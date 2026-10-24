@@ -16,6 +16,7 @@ MACHINE_PERMISSIONS = frozenset(
     {
         "segments:write", "telemetry:read", "retention:admin",
         "credentials:revoke", "integrity:admin", "evidence:download",
+        "evidence:approve",
     }
 )
 _CREDENTIAL_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")

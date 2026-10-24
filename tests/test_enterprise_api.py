@@ -14,6 +14,7 @@ from ranklens_enterprise.database import (
     AttemptGeneration,
     AttemptRecord,
     EvidenceDownloadAudit,
+    EvidenceExportGrant,
     IntegrityIncident,
     IntegrityNotification,
     IntegrityNotificationRedrive,
@@ -44,9 +45,12 @@ class EnterpriseApiTests(unittest.TestCase):
         self.security_token = "security-admin-token-with-at-least-24-characters"
         self.integrity_token = "integrity-admin-token-with-at-least-24-characters"
         self.evidence_token = "evidence-download-token-with-at-least-24-characters"
+        self.evidence_approval_token = "evidence-approval-token-with-at-least-24-characters"
+        self.dual_evidence_token = "dual-evidence-token-with-at-least-24-characters"
         self.other_tenant_token = "other-tenant-token-with-at-least-24-characters"
         self.other_integrity_token = "other-integrity-token-with-at-least-24-characters"
         self.other_evidence_token = "other-evidence-token-with-at-least-24-characters"
+        self.other_evidence_approval_token = "other-approval-token-with-at-least-24-characters"
         settings = Settings(
             database_url=self.database_url,
             object_root=self.object_root,
@@ -69,6 +73,16 @@ class EnterpriseApiTests(unittest.TestCase):
                     {"telemetry:read", "evidence:download"},
                 ),
                 self.credential(
+                    self.evidence_approval_token,
+                    "test-evidence-approver",
+                    {"telemetry:read", "evidence:approve"},
+                ),
+                self.credential(
+                    self.dual_evidence_token,
+                    "test-dual-evidence",
+                    {"telemetry:read", "evidence:approve", "evidence:download"},
+                ),
+                self.credential(
                     self.other_tenant_token,
                     "other-tenant-agent",
                     {"segments:write"},
@@ -84,6 +98,12 @@ class EnterpriseApiTests(unittest.TestCase):
                     self.other_evidence_token,
                     "other-evidence",
                     {"evidence:download"},
+                    tenant_id="tenant-b",
+                ),
+                self.credential(
+                    self.other_evidence_approval_token,
+                    "other-evidence-approver",
+                    {"evidence:approve"},
                     tenant_id="tenant-b",
                 ),
             ),
@@ -1208,14 +1228,45 @@ class EnterpriseApiTests(unittest.TestCase):
 
         read_headers = {"Authorization": f"Bearer {self.read_token}"}
         evidence_headers = {"Authorization": f"Bearer {self.evidence_token}"}
+        approval_headers = {"Authorization": f"Bearer {self.evidence_approval_token}"}
+        approval_forbidden = self.client.post(
+            "/v1/reports/attempt-download/export-grants",
+            params={"cluster_id": "cluster-a"}, headers=evidence_headers,
+            json={"artifact_kind": "report", "expires_in_seconds": 600,
+                  "reason": "download for incident analysis"},
+        )
+        approval_isolated = self.client.post(
+            "/v1/reports/attempt-download/export-grants",
+            params={"cluster_id": "cluster-a"},
+            headers={"Authorization": f"Bearer {self.other_evidence_approval_token}"},
+            json={"artifact_kind": "report", "expires_in_seconds": 600,
+                  "reason": "cross-tenant attempt"},
+        )
+        report_grant = self.client.post(
+            "/v1/reports/attempt-download/export-grants",
+            params={"cluster_id": "cluster-a"}, headers=approval_headers,
+            json={"artifact_kind": "report", "expires_in_seconds": 600,
+                  "reason": "download for incident analysis"},
+        )
+        parquet_grant = self.client.post(
+            "/v1/reports/attempt-download/export-grants",
+            params={"cluster_id": "cluster-a"}, headers=approval_headers,
+            json={"artifact_kind": "parquet", "expires_in_seconds": 600,
+                  "reason": "bounded offline rank analysis"},
+        )
+        self.assertEqual(approval_forbidden.status_code, 403)
+        self.assertEqual(approval_isolated.status_code, 404)
+        self.assertEqual(report_grant.status_code, 201)
+        self.assertEqual(report_grant.json()["state"], "active")
+        self.assertEqual(parquet_grant.status_code, 201)
         forbidden = self.client.get(
             "/v1/reports/attempt-download/artifact",
-            params={"cluster_id": "cluster-a"},
+            params={"cluster_id": "cluster-a", "grant_id": report_grant.json()["grant_id"]},
             headers=read_headers,
         )
         isolated = self.client.get(
             "/v1/reports/attempt-download/artifact",
-            params={"cluster_id": "cluster-a"},
+            params={"cluster_id": "cluster-a", "grant_id": report_grant.json()["grant_id"]},
             headers={"Authorization": f"Bearer {self.other_evidence_token}"},
         )
         metadata = self.client.get(
@@ -1225,12 +1276,17 @@ class EnterpriseApiTests(unittest.TestCase):
         )
         report = self.client.get(
             "/v1/reports/attempt-download/artifact",
-            params={"cluster_id": "cluster-a"},
+            params={"cluster_id": "cluster-a", "grant_id": report_grant.json()["grant_id"]},
+            headers=evidence_headers,
+        )
+        replay = self.client.get(
+            "/v1/reports/attempt-download/artifact",
+            params={"cluster_id": "cluster-a", "grant_id": report_grant.json()["grant_id"]},
             headers=evidence_headers,
         )
         parquet = self.client.get(
             "/v1/reports/attempt-download/artifact",
-            params={"cluster_id": "cluster-a", "artifact_kind": "parquet"},
+            params={"cluster_id": "cluster-a", "grant_id": parquet_grant.json()["grant_id"]},
             headers=evidence_headers,
         )
 
@@ -1244,9 +1300,41 @@ class EnterpriseApiTests(unittest.TestCase):
         self.assertEqual(report.headers["cache-control"], "no-store")
         self.assertEqual(report.headers["x-content-sha256"], report_digest)
         self.assertIn("ranklens-attempt-download-r1.json", report.headers["content-disposition"])
+        self.assertEqual(replay.status_code, 409)
+        self.assertEqual(replay.json()["detail"]["code"], "evidence_export_grant_consumed")
         self.assertEqual(parquet.status_code, 200)
         self.assertEqual(parquet.content, parquet_payload)
         self.assertEqual(parquet.headers["content-type"], "application/vnd.apache.parquet")
+        grant_history = self.client.get(
+            "/v1/evidence-export-grants",
+            params={"cluster_id": "cluster-a", "attempt_id": "attempt-download"},
+            headers=approval_headers,
+        )
+        self.assertEqual(grant_history.status_code, 200)
+        self.assertEqual(len(grant_history.json()), 2)
+        self.assertEqual({item["state"] for item in grant_history.json()}, {"consumed"})
+        dual_headers = {"Authorization": f"Bearer {self.dual_evidence_token}"}
+        self_approved_grant = self.client.post(
+            "/v1/reports/attempt-download/export-grants",
+            params={"cluster_id": "cluster-a"},
+            headers=dual_headers,
+            json={"artifact_kind": "report", "expires_in_seconds": 600,
+                  "reason": "verify separation of approval and download"},
+        )
+        self.assertEqual(self_approved_grant.status_code, 201)
+        self_approved_download = self.client.get(
+            "/v1/reports/attempt-download/artifact",
+            params={
+                "cluster_id": "cluster-a",
+                "grant_id": self_approved_grant.json()["grant_id"],
+            },
+            headers=dual_headers,
+        )
+        self.assertEqual(self_approved_download.status_code, 403)
+        self.assertEqual(
+            self_approved_download.json()["detail"]["code"],
+            "evidence_export_self_approval_forbidden",
+        )
         audit_forbidden = self.client.get(
             "/v1/evidence-downloads",
             params={"cluster_id": "cluster-a"},
@@ -1286,10 +1374,17 @@ class EnterpriseApiTests(unittest.TestCase):
             self.assertEqual(report_audit.downloaded_by_credential_id, "test-evidence")
             self.assertEqual(report_audit.payload_bytes, len(report_payload))
             self.assertEqual(parquet_audit.artifact_kind, "parquet")
+        corrupt_grant = self.client.post(
+            "/v1/reports/attempt-download/export-grants",
+            params={"cluster_id": "cluster-a"}, headers=approval_headers,
+            json={"artifact_kind": "report", "expires_in_seconds": 600,
+                  "reason": "verify corrupt-artifact failure path"},
+        )
+        self.assertEqual(corrupt_grant.status_code, 201)
         (self.object_root / report_key).write_bytes(b"tampered")
         corrupt = self.client.get(
             "/v1/reports/attempt-download/artifact",
-            params={"cluster_id": "cluster-a"},
+            params={"cluster_id": "cluster-a", "grant_id": corrupt_grant.json()["grant_id"]},
             headers=evidence_headers,
         )
         self.assertEqual(corrupt.status_code, 503)
@@ -1301,6 +1396,33 @@ class EnterpriseApiTests(unittest.TestCase):
             ).json()),
             2,
         )
+        expired_grant = self.client.post(
+            "/v1/reports/attempt-download/export-grants",
+            params={"cluster_id": "cluster-a"}, headers=approval_headers,
+            json={"artifact_kind": "parquet", "expires_in_seconds": 600,
+                  "reason": "verify expiry fence"},
+        )
+        self.assertEqual(expired_grant.status_code, 201)
+        with sessions.begin() as session:
+            stored_grant = session.get(
+                EvidenceExportGrant, expired_grant.json()["grant_id"]
+            )
+            assert stored_grant is not None
+            stored_grant.expires_at = now - timedelta(seconds=1)
+        expired = self.client.get(
+            "/v1/reports/attempt-download/artifact",
+            params={"cluster_id": "cluster-a", "grant_id": expired_grant.json()["grant_id"]},
+            headers=evidence_headers,
+        )
+        self.assertEqual(expired.status_code, 409)
+        self.assertEqual(expired.json()["detail"]["code"], "evidence_export_grant_expired")
+        deletion_grant = self.client.post(
+            "/v1/reports/attempt-download/export-grants",
+            params={"cluster_id": "cluster-a"}, headers=approval_headers,
+            json={"artifact_kind": "parquet", "expires_in_seconds": 600,
+                  "reason": "verify deletion fence"},
+        )
+        self.assertEqual(deletion_grant.status_code, 201)
         with sessions.begin() as session:
             generation = session.get(
                 AttemptGeneration, ("tenant-a", "cluster-a", "attempt-download")
@@ -1311,7 +1433,7 @@ class EnterpriseApiTests(unittest.TestCase):
         engine.dispose()
         deleted = self.client.get(
             "/v1/reports/attempt-download/artifact",
-            params={"cluster_id": "cluster-a", "artifact_kind": "parquet"},
+            params={"cluster_id": "cluster-a", "grant_id": deletion_grant.json()["grant_id"]},
             headers=evidence_headers,
         )
         self.assertEqual(deleted.status_code, 404)

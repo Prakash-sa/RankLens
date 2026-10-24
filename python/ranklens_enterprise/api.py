@@ -6,7 +6,7 @@ import argparse
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from datetime import timezone
+from datetime import timedelta, timezone
 from typing import List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
@@ -24,6 +24,8 @@ from .contracts import (
     AttemptView,
     DurableReceipt,
     EvidenceDownloadAuditView,
+    EvidenceExportGrantCreate,
+    EvidenceExportGrantView,
     HealthStatus,
     IntegrityIncidentResolutionRequest,
     IntegrityIncidentView,
@@ -50,6 +52,7 @@ from .database import (
     AttemptHold,
     AttemptRecord,
     EvidenceDownloadAudit,
+    EvidenceExportGrant,
     MachineCredentialRevocation,
     IntegrityIncident,
     IntegrityNotification,
@@ -1230,6 +1233,123 @@ def create_app(settings: Settings) -> FastAPI:
             download_available="evidence:download" in principal.permissions,
         )
 
+    def evidence_export_grant_view(
+        grant: EvidenceExportGrant,
+    ) -> EvidenceExportGrantView:
+        expires_at = grant.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if grant.consumed_at is not None:
+            state = "consumed"
+        elif expires_at <= utc_now():
+            state = "expired"
+        else:
+            state = "active"
+        return EvidenceExportGrantView(
+            grant_id=grant.grant_id,
+            tenant_id=grant.tenant_id,
+            cluster_id=grant.cluster_id,
+            attempt_id=grant.attempt_id,
+            revision_id=grant.revision_id,
+            revision_number=grant.revision_number,
+            artifact_kind=grant.artifact_kind,
+            reason=grant.reason,
+            approved_by_credential_id=grant.approved_by_credential_id,
+            created_at=grant.created_at,
+            expires_at=grant.expires_at,
+            state=state,
+            consumed_at=grant.consumed_at,
+            consumed_by_credential_id=grant.consumed_by_credential_id,
+            download_id=grant.download_id,
+        )
+
+    @app.post(
+        "/v1/reports/{attempt_id}/export-grants",
+        response_model=EvidenceExportGrantView,
+        status_code=201,
+    )
+    def create_evidence_export_grant(
+        request: EvidenceExportGrantCreate,
+        attempt_id: str = Path(
+            min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$"
+        ),
+        cluster_id: str = Query(min_length=1, max_length=128),
+        revision_number: Optional[int] = Query(default=None, ge=1, le=2**63 - 1),
+        principal: MachinePrincipal = Depends(
+            authenticator.authenticate_evidence_approver
+        ),
+    ) -> EvidenceExportGrantView:
+        if cluster_id not in principal.clusters:
+            raise HTTPException(status_code=404, detail={"code": "cluster_not_found"})
+        identity = (principal.tenant_id, cluster_id, attempt_id)
+        now = utc_now()
+        with sessions.begin() as session:
+            lock_stream(session, f"attempt:{':'.join(identity)}")
+            revision, _ = resolve_report_revision_in_session(
+                session,
+                principal.tenant_id,
+                cluster_id,
+                attempt_id,
+                revision_number,
+            )
+            if request.artifact_kind == "parquet" and (
+                not revision.parquet_object_key or not revision.parquet_sha256
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "report_artifact_not_available"},
+                )
+            grant = EvidenceExportGrant(
+                grant_id=str(uuid.uuid4()),
+                tenant_id=principal.tenant_id,
+                cluster_id=cluster_id,
+                attempt_id=attempt_id,
+                revision_id=revision.revision_id,
+                revision_number=revision.revision_number,
+                artifact_kind=request.artifact_kind,
+                reason=request.reason,
+                approved_by_credential_id=principal.credential_id,
+                created_at=now,
+                expires_at=now + timedelta(seconds=request.expires_in_seconds),
+                consumed_at=None,
+                consumed_by_credential_id=None,
+                download_id=None,
+            )
+            session.add(grant)
+        return evidence_export_grant_view(grant)
+
+    @app.get(
+        "/v1/evidence-export-grants",
+        response_model=List[EvidenceExportGrantView],
+    )
+    def evidence_export_grant_history(
+        cluster_id: str = Query(min_length=1, max_length=128),
+        attempt_id: Optional[str] = Query(
+            default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$"
+        ),
+        limit: int = Query(default=100, ge=1, le=500),
+        principal: MachinePrincipal = Depends(
+            authenticator.authenticate_evidence_approver
+        ),
+    ) -> List[EvidenceExportGrantView]:
+        if cluster_id not in principal.clusters:
+            raise HTTPException(status_code=404, detail={"code": "cluster_not_found"})
+        statement = select(EvidenceExportGrant).where(
+            EvidenceExportGrant.tenant_id == principal.tenant_id,
+            EvidenceExportGrant.cluster_id == cluster_id,
+        )
+        if attempt_id is not None:
+            statement = statement.where(EvidenceExportGrant.attempt_id == attempt_id)
+        statement = statement.order_by(
+            EvidenceExportGrant.created_at.desc(),
+            EvidenceExportGrant.grant_id,
+        ).limit(limit)
+        with sessions() as session:
+            return [
+                evidence_export_grant_view(grant)
+                for grant in session.scalars(statement).all()
+            ]
+
     @app.get(
         "/v1/evidence-downloads",
         response_model=List[EvidenceDownloadAuditView],
@@ -1283,8 +1403,7 @@ def create_app(settings: Settings) -> FastAPI:
             min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$"
         ),
         cluster_id: str = Query(min_length=1, max_length=128),
-        artifact_kind: str = Query(default="report", pattern=r"^(report|parquet)$"),
-        revision_number: Optional[int] = Query(default=None, ge=1, le=2**63 - 1),
+        grant_id: uuid.UUID = Query(),
         principal: MachinePrincipal = Depends(
             authenticator.authenticate_evidence_download
         ),
@@ -1295,13 +1414,49 @@ def create_app(settings: Settings) -> FastAPI:
         download_id = str(uuid.uuid4())
         with sessions.begin() as session:
             lock_stream(session, f"attempt:{':'.join(identity)}")
+            lock_stream(session, f"evidence-export-grant:{grant_id}")
+            grant = session.get(EvidenceExportGrant, str(grant_id))
+            if (
+                grant is None
+                or grant.tenant_id != principal.tenant_id
+                or grant.cluster_id != cluster_id
+                or grant.attempt_id != attempt_id
+            ):
+                raise HTTPException(
+                    status_code=404,
+                    detail={"code": "evidence_export_grant_not_found"},
+                )
+            if grant.approved_by_credential_id == principal.credential_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "evidence_export_self_approval_forbidden"},
+                )
+            expires_at = grant.expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if grant.consumed_at is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "evidence_export_grant_consumed"},
+                )
+            if expires_at <= utc_now():
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "evidence_export_grant_expired"},
+                )
             revision, _ = resolve_report_revision_in_session(
                 session,
                 principal.tenant_id,
                 cluster_id,
                 attempt_id,
-                revision_number,
+                grant.revision_number,
             )
+            if revision.revision_id != grant.revision_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "evidence_export_grant_revision_changed"},
+                )
+            artifact_kind = grant.artifact_kind
             if artifact_kind == "parquet":
                 object_key = revision.parquet_object_key
                 digest = revision.parquet_sha256
@@ -1348,6 +1503,9 @@ def create_app(settings: Settings) -> FastAPI:
                     downloaded_at=utc_now(),
                 )
             )
+            grant.consumed_at = utc_now()
+            grant.consumed_by_credential_id = principal.credential_id
+            grant.download_id = download_id
         safe_attempt = attempt_id.replace(":", "-")
         return Response(
             content=payload,

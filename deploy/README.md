@@ -24,12 +24,16 @@ for audit, and a revoked credential ID must not be reused. Validity windows use 
 timestamps, and overlapping old and new credentials support a controlled rotation. Removing a
 credential from configuration still requires an API restart to take effect.
 
-Report JSON and Parquet evidence downloads require the separate `evidence:download` permission.
-Each successful delivery is checksum-verified, limited by
+Report JSON and Parquet evidence exports use two separate identities. An approver with
+`evidence:approve` creates a reasoned, one-time grant for an exact report revision and artifact;
+the grant expires after 1 minute to 24 hours. A different identity with `evidence:download` uses
+the grant ID to retrieve the artifact. The API rejects self-approved, expired, and reused grants,
+and exposes tenant-scoped grant history to approvers. Each successful delivery is checksum-verified, limited by
 `RANKLENS_MAX_EVIDENCE_DOWNLOAD_BYTES` (64 MiB by default), and recorded with its tenant, cluster,
 attempt, revision, digest, size, credential, and time. Download history is available only within the
-same authenticated tenant and cluster. Use a dedicated export identity and keep the default limit
-unless the deployment has an approved memory and egress budget.
+same authenticated tenant and cluster. Keep both identities separate and retain the approval reason
+with the incident or customer request that authorized the export. Keep the default size limit unless
+the deployment has an approved memory and egress budget.
 
 Retention administrators can also create append-only cluster policy revisions. A new revision
 applies to new attempts only, so later edits never silently rewrite an existing attempt's fixed

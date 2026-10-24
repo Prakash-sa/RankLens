@@ -563,6 +563,39 @@ class EvidenceDownloadAudit(Base):
     downloaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class EvidenceExportGrant(Base):
+    """One-time, revision-bound authorization for an evidence artifact export."""
+
+    __tablename__ = "evidence_export_grants"
+    __table_args__ = (
+        Index(
+            "ix_evidence_export_grant_scope",
+            "tenant_id",
+            "cluster_id",
+            "attempt_id",
+            "created_at",
+        ),
+        Index("ix_evidence_export_grant_expiry", "expires_at", "grant_id"),
+    )
+
+    grant_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    cluster_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    attempt_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    revision_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    revision_number: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    artifact_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason: Mapped[str] = mapped_column(String(512), nullable=False)
+    approved_by_credential_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    consumed_by_credential_id: Mapped[Optional[str]] = mapped_column(
+        String(128), nullable=True
+    )
+    download_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+
+
 class SchedulerObservation(Base):
     __tablename__ = "scheduler_observations"
     __table_args__ = (

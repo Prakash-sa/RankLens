@@ -167,6 +167,7 @@ class ReportRevisionView(BaseModel):
     created_at: datetime
     current: bool
     download_available: bool = False
+    download_requires_grant: bool = True
 
 
 class EvidenceDownloadAuditView(BaseModel):
@@ -183,6 +184,34 @@ class EvidenceDownloadAuditView(BaseModel):
     payload_bytes: int
     downloaded_by_credential_id: str
     downloaded_at: datetime
+
+
+class EvidenceExportGrantCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    artifact_kind: Literal["report", "parquet"] = "report"
+    expires_in_seconds: int = Field(ge=60, le=86400)
+    reason: str = Field(min_length=1, max_length=512)
+
+
+class EvidenceExportGrantView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    grant_id: str
+    tenant_id: str
+    cluster_id: str
+    attempt_id: str
+    revision_id: str
+    revision_number: int
+    artifact_kind: Literal["report", "parquet"]
+    reason: str
+    approved_by_credential_id: str
+    created_at: datetime
+    expires_at: datetime
+    state: Literal["active", "expired", "consumed"]
+    consumed_at: Optional[datetime] = None
+    consumed_by_credential_id: Optional[str] = None
+    download_id: Optional[str] = None
 
 
 class RankAggregateView(BaseModel):

@@ -108,6 +108,11 @@ class MachineAuthenticator:
     ) -> MachinePrincipal:
         return self._authenticate(authorization, "evidence:download")
 
+    def authenticate_evidence_approver(
+        self, authorization: str = Header(default="")
+    ) -> MachinePrincipal:
+        return self._authenticate(authorization, "evidence:approve")
+
     def revoke_credential(
         self,
         principal: MachinePrincipal,
