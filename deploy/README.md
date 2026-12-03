@@ -27,8 +27,9 @@ credential from configuration still requires an API restart to take effect.
 Report JSON and Parquet evidence exports use two separate identities. An approver with
 `evidence:approve` creates a reasoned, one-time grant for an exact report revision and artifact;
 the grant expires after 1 minute to 24 hours. A different identity with `evidence:download` uses
-the grant ID to retrieve the artifact. The API rejects self-approved, expired, and reused grants,
-and exposes tenant-scoped grant history to approvers. Each successful delivery is checksum-verified, limited by
+the grant ID to retrieve the artifact. Before it is consumed, an approver can cancel the grant with
+an audited reason; exact cancellation retries are safe. The API rejects self-approved, cancelled,
+expired, and reused grants, and exposes tenant-scoped grant history to approvers. Each successful delivery is checksum-verified, limited by
 `RANKLENS_MAX_EVIDENCE_DOWNLOAD_BYTES` (64 MiB by default), and recorded with its tenant, cluster,
 attempt, revision, digest, size, credential, and time. Download history is available only within the
 same authenticated tenant and cluster. Keep both identities separate and retain the approval reason

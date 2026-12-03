@@ -1335,6 +1335,89 @@ class EnterpriseApiTests(unittest.TestCase):
             self_approved_download.json()["detail"]["code"],
             "evidence_export_self_approval_forbidden",
         )
+        cancellation_grant = self.client.post(
+            "/v1/reports/attempt-download/export-grants",
+            params={"cluster_id": "cluster-a"},
+            headers=approval_headers,
+            json={"artifact_kind": "report", "expires_in_seconds": 600,
+                  "reason": "temporary customer evidence request"},
+        )
+        self.assertEqual(cancellation_grant.status_code, 201)
+        cancellation_path = (
+            "/v1/evidence-export-grants/"
+            f"{cancellation_grant.json()['grant_id']}/cancellation"
+        )
+        cancellation_forbidden = self.client.post(
+            cancellation_path,
+            params={"cluster_id": "cluster-a"},
+            headers=evidence_headers,
+            json={"reason": "request withdrawn"},
+        )
+        cancellation_isolated = self.client.post(
+            cancellation_path,
+            params={"cluster_id": "cluster-a"},
+            headers={"Authorization": f"Bearer {self.other_evidence_approval_token}"},
+            json={"reason": "cross-tenant cancellation"},
+        )
+        cancellation = self.client.post(
+            cancellation_path,
+            params={"cluster_id": "cluster-a"},
+            headers=approval_headers,
+            json={"reason": "request withdrawn"},
+        )
+        cancellation_replay = self.client.post(
+            cancellation_path,
+            params={"cluster_id": "cluster-a"},
+            headers=approval_headers,
+            json={"reason": "request withdrawn"},
+        )
+        cancellation_conflict = self.client.post(
+            cancellation_path,
+            params={"cluster_id": "cluster-a"},
+            headers=approval_headers,
+            json={"reason": "different cancellation reason"},
+        )
+        cancelled_download = self.client.get(
+            "/v1/reports/attempt-download/artifact",
+            params={
+                "cluster_id": "cluster-a",
+                "grant_id": cancellation_grant.json()["grant_id"],
+            },
+            headers=evidence_headers,
+        )
+        consumed_cancellation = self.client.post(
+            f"/v1/evidence-export-grants/{report_grant.json()['grant_id']}/cancellation",
+            params={"cluster_id": "cluster-a"},
+            headers=approval_headers,
+            json={"reason": "too late to revoke"},
+        )
+        self.assertEqual(cancellation_forbidden.status_code, 403)
+        self.assertEqual(cancellation_isolated.status_code, 404)
+        self.assertEqual(cancellation.status_code, 200)
+        self.assertEqual(cancellation.json()["state"], "cancelled")
+        self.assertEqual(
+            cancellation.json()["cancelled_by_credential_id"],
+            "test-evidence-approver",
+        )
+        self.assertEqual(cancellation.json()["cancellation_reason"], "request withdrawn")
+        self.assertEqual(
+            cancellation_replay.json()["cancelled_at"], cancellation.json()["cancelled_at"]
+        )
+        self.assertEqual(cancellation_conflict.status_code, 409)
+        self.assertEqual(
+            cancellation_conflict.json()["detail"]["code"],
+            "evidence_export_grant_cancellation_conflict",
+        )
+        self.assertEqual(cancelled_download.status_code, 409)
+        self.assertEqual(
+            cancelled_download.json()["detail"]["code"],
+            "evidence_export_grant_cancelled",
+        )
+        self.assertEqual(consumed_cancellation.status_code, 409)
+        self.assertEqual(
+            consumed_cancellation.json()["detail"]["code"],
+            "evidence_export_grant_consumed",
+        )
         audit_forbidden = self.client.get(
             "/v1/evidence-downloads",
             params={"cluster_id": "cluster-a"},
@@ -1416,6 +1499,17 @@ class EnterpriseApiTests(unittest.TestCase):
         )
         self.assertEqual(expired.status_code, 409)
         self.assertEqual(expired.json()["detail"]["code"], "evidence_export_grant_expired")
+        expired_cancellation = self.client.post(
+            f"/v1/evidence-export-grants/{expired_grant.json()['grant_id']}/cancellation",
+            params={"cluster_id": "cluster-a"},
+            headers=approval_headers,
+            json={"reason": "too late to revoke"},
+        )
+        self.assertEqual(expired_cancellation.status_code, 409)
+        self.assertEqual(
+            expired_cancellation.json()["detail"]["code"],
+            "evidence_export_grant_expired",
+        )
         deletion_grant = self.client.post(
             "/v1/reports/attempt-download/export-grants",
             params={"cluster_id": "cluster-a"}, headers=approval_headers,

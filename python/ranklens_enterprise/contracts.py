@@ -194,6 +194,12 @@ class EvidenceExportGrantCreate(BaseModel):
     reason: str = Field(min_length=1, max_length=512)
 
 
+class EvidenceExportGrantCancellation(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    reason: str = Field(min_length=1, max_length=512)
+
+
 class EvidenceExportGrantView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -208,7 +214,10 @@ class EvidenceExportGrantView(BaseModel):
     approved_by_credential_id: str
     created_at: datetime
     expires_at: datetime
-    state: Literal["active", "expired", "consumed"]
+    state: Literal["active", "expired", "cancelled", "consumed"]
+    cancelled_at: Optional[datetime] = None
+    cancelled_by_credential_id: Optional[str] = None
+    cancellation_reason: Optional[str] = None
     consumed_at: Optional[datetime] = None
     consumed_by_credential_id: Optional[str] = None
     download_id: Optional[str] = None

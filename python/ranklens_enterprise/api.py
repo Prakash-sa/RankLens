@@ -6,7 +6,7 @@ import argparse
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
@@ -24,6 +24,7 @@ from .contracts import (
     AttemptView,
     DurableReceipt,
     EvidenceDownloadAuditView,
+    EvidenceExportGrantCancellation,
     EvidenceExportGrantCreate,
     EvidenceExportGrantView,
     HealthStatus,
@@ -1236,11 +1237,16 @@ def create_app(settings: Settings) -> FastAPI:
     def evidence_export_grant_view(
         grant: EvidenceExportGrant,
     ) -> EvidenceExportGrantView:
-        expires_at = grant.expires_at
-        if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        def normalized_utc(value: Optional[datetime]) -> Optional[datetime]:
+            if value is not None and value.tzinfo is None:
+                return value.replace(tzinfo=timezone.utc)
+            return value
+
+        expires_at = normalized_utc(grant.expires_at)
         if grant.consumed_at is not None:
             state = "consumed"
+        elif grant.cancelled_at is not None:
+            state = "cancelled"
         elif expires_at <= utc_now():
             state = "expired"
         else:
@@ -1255,10 +1261,13 @@ def create_app(settings: Settings) -> FastAPI:
             artifact_kind=grant.artifact_kind,
             reason=grant.reason,
             approved_by_credential_id=grant.approved_by_credential_id,
-            created_at=grant.created_at,
-            expires_at=grant.expires_at,
+            created_at=normalized_utc(grant.created_at),
+            expires_at=expires_at,
             state=state,
-            consumed_at=grant.consumed_at,
+            cancelled_at=normalized_utc(grant.cancelled_at),
+            cancelled_by_credential_id=grant.cancelled_by_credential_id,
+            cancellation_reason=grant.cancellation_reason,
+            consumed_at=normalized_utc(grant.consumed_at),
             consumed_by_credential_id=grant.consumed_by_credential_id,
             download_id=grant.download_id,
         )
@@ -1311,6 +1320,9 @@ def create_app(settings: Settings) -> FastAPI:
                 approved_by_credential_id=principal.credential_id,
                 created_at=now,
                 expires_at=now + timedelta(seconds=request.expires_in_seconds),
+                cancelled_at=None,
+                cancelled_by_credential_id=None,
+                cancellation_reason=None,
                 consumed_at=None,
                 consumed_by_credential_id=None,
                 download_id=None,
@@ -1349,6 +1361,60 @@ def create_app(settings: Settings) -> FastAPI:
                 evidence_export_grant_view(grant)
                 for grant in session.scalars(statement).all()
             ]
+
+    @app.post(
+        "/v1/evidence-export-grants/{grant_id}/cancellation",
+        response_model=EvidenceExportGrantView,
+    )
+    def cancel_evidence_export_grant(
+        request: EvidenceExportGrantCancellation,
+        grant_id: uuid.UUID = Path(),
+        cluster_id: str = Query(min_length=1, max_length=128),
+        principal: MachinePrincipal = Depends(
+            authenticator.authenticate_evidence_approver
+        ),
+    ) -> EvidenceExportGrantView:
+        if cluster_id not in principal.clusters:
+            raise HTTPException(status_code=404, detail={"code": "cluster_not_found"})
+        with sessions.begin() as session:
+            lock_stream(session, f"evidence-export-grant:{grant_id}")
+            grant = session.get(EvidenceExportGrant, str(grant_id))
+            if (
+                grant is None
+                or grant.tenant_id != principal.tenant_id
+                or grant.cluster_id != cluster_id
+            ):
+                raise HTTPException(
+                    status_code=404,
+                    detail={"code": "evidence_export_grant_not_found"},
+                )
+            if grant.cancelled_at is not None:
+                if (
+                    grant.cancelled_by_credential_id == principal.credential_id
+                    and grant.cancellation_reason == request.reason
+                ):
+                    return evidence_export_grant_view(grant)
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "evidence_export_grant_cancellation_conflict"},
+                )
+            if grant.consumed_at is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "evidence_export_grant_consumed"},
+                )
+            expires_at = grant.expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if expires_at <= utc_now():
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "evidence_export_grant_expired"},
+                )
+            grant.cancelled_at = utc_now()
+            grant.cancelled_by_credential_id = principal.credential_id
+            grant.cancellation_reason = request.reason
+        return evidence_export_grant_view(grant)
 
     @app.get(
         "/v1/evidence-downloads",
@@ -1430,6 +1496,11 @@ def create_app(settings: Settings) -> FastAPI:
                 raise HTTPException(
                     status_code=403,
                     detail={"code": "evidence_export_self_approval_forbidden"},
+                )
+            if grant.cancelled_at is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "evidence_export_grant_cancelled"},
                 )
             expires_at = grant.expires_at
             if expires_at.tzinfo is None:

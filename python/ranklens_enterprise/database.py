@@ -589,6 +589,15 @@ class EvidenceExportGrant(Base):
     approved_by_credential_id: Mapped[str] = mapped_column(String(128), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    cancelled_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cancelled_by_credential_id: Mapped[Optional[str]] = mapped_column(
+        String(128), nullable=True
+    )
+    cancellation_reason: Mapped[Optional[str]] = mapped_column(
+        String(512), nullable=True
+    )
     consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     consumed_by_credential_id: Mapped[Optional[str]] = mapped_column(
         String(128), nullable=True

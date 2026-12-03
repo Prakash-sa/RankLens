@@ -105,8 +105,9 @@ source rows; larger studies are rejected instead of creating an unbounded servic
 the [security policy](SECURITY.md) before enabling network ingestion.
 
 Authorized operators can download the exact immutable JSON or Parquet artifact behind a report.
-Every export needs a short-lived, one-time approval from a different identity, is checksum-verified
-and size-bounded, and leaves an audit record without exposing internal object-storage keys.
+Every export needs a short-lived, one-time approval from a different identity. Approvals can be
+revoked before use; successful downloads are checksum-verified and size-bounded, and leave an audit
+record without exposing internal object-storage keys.
 
 Attempt deletion is generation-fenced before a leased background worker removes its telemetry,
 report artifacts, and catalog rows. Shared content-addressed segments are retained while another
