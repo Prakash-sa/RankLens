@@ -69,6 +69,8 @@ jobs:
           alembic downgrade 0016_retention_policy_backfills
           alembic upgrade head
           alembic check
+      - name: Verify concurrent PostgreSQL admission
+        run: RANKLENS_TEST_POSTGRES_URL="$RANKLENS_DATABASE_URL" python -m unittest discover -s tests -p test_postgres_admission.py -v
 
   agent:
     runs-on: ubuntu-24.04

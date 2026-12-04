@@ -773,6 +773,8 @@ class IngestionService:
 
             exact = session.scalar(select(SegmentManifest).where(self._exact_filter(principal.tenant_id, segment)))
             if exact is not None:
+                if exact.attempt_id != segment.attempt_id:
+                    raise AdmissionConflict("attempt_identity_conflict", "sequence range belongs to a different attempt")
                 if exact.payload_sha256 != segment.payload_sha256:
                     raise AdmissionConflict("range_digest_conflict", "sequence range already has different content")
                 return self._receipt(exact, replayed=True)
@@ -806,6 +808,8 @@ class IngestionService:
                         retriable=True,
                     )
                 if reservation.state == "reserved":
+                    if reservation.attempt_id != segment.attempt_id:
+                        raise AdmissionConflict("attempt_identity_conflict", "reserved sequence range belongs to a different attempt")
                     if reservation.payload_sha256 != segment.payload_sha256:
                         raise AdmissionConflict(
                             "reservation_digest_conflict",
@@ -854,7 +858,7 @@ class IngestionService:
             lock_stream(session, f"object:{prepared.object_key}")
             generation = self._current_generation(session, principal.tenant_id, segment)
             reservation = session.get(AdmissionReservation, reservation_id)
-            if reservation is None or reservation.state != "reserved":
+            if reservation is None or reservation.state not in {"reserved", "committed"}:
                 raise AdmissionConflict("reservation_expired", "admission reservation is no longer valid", retriable=True)
             if generation != reservation.deletion_generation or generation != segment.deletion_generation:
                 reservation.state = "fenced"
@@ -877,9 +881,16 @@ class IngestionService:
                     existing_overlap.first_sequence == segment.first_sequence
                     and existing_overlap.last_sequence == segment.last_sequence
                     and existing_overlap.payload_sha256 == segment.payload_sha256
+                    and existing_overlap.attempt_id == segment.attempt_id
+                    and existing_overlap.deletion_generation == generation
                 ):
                     reservation.state = "committed"
                     return self._receipt(existing_overlap, replayed=True)
+            if reservation.state == "committed":
+                raise AdmissionConflict(
+                    "catalog_inconsistent", "committed reservation is missing its manifest", retriable=True
+                )
+            if existing_overlap is not None:
                 reservation.state = "conflicted"
                 raise AdmissionConflict("sequence_overlap", "segment overlaps an admitted sequence range")
 
