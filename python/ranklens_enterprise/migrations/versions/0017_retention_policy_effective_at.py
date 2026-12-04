@@ -15,6 +15,10 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    if op.get_context().dialect.name == "postgresql":
+        # Alembic creates this column as VARCHAR(32). Widen it before Alembic
+        # records this revision, the first ID in the chain longer than 32.
+        op.alter_column("alembic_version", "version_num", type_=sa.Text())
     op.add_column(
         "retention_policy_revisions",
         sa.Column("effective_at", sa.DateTime(timezone=True), nullable=True),
