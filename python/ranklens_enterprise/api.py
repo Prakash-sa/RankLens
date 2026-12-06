@@ -93,12 +93,14 @@ def create_app(settings: Settings) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        if settings.bootstrap_schema:
-            initialize_schema(engine)
-        else:
-            assert_schema_ready(engine)
-        yield
-        engine.dispose()
+        try:
+            if settings.bootstrap_schema:
+                initialize_schema(engine)
+            else:
+                assert_schema_ready(engine)
+            yield
+        finally:
+            engine.dispose()
 
     app = FastAPI(
         title="RankLens Enterprise API",

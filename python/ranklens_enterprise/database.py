@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlalchemy import BigInteger, DateTime, Index, Integer, String, Text, UniqueConstraint, create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -689,16 +692,45 @@ def initialize_schema(engine) -> None:
 
 
 def assert_schema_ready(engine) -> None:
-    """Fail closed when a service starts without the reviewed migration chain."""
+    """Require the packaged migration heads and the tables and columns we use."""
 
-    available = set(inspect(engine).get_table_names())
-    required = {"alembic_version", *Base.metadata.tables.keys()}
-    missing = required.difference(available)
-    if missing:
-        raise RuntimeError(
-            "database migrations are not current; missing tables: "
-            + ", ".join(sorted(missing))
-        )
+    scripts = ScriptDirectory(str(Path(__file__).with_name("migrations")))
+    expected = set(scripts.get_heads())
+    if not expected:
+        raise RuntimeError("RankLens migration revisions are missing from the installation")
+
+    with engine.connect() as connection:
+        inspector = inspect(connection)
+        available = set(inspector.get_table_names())
+        required = {"alembic_version", *Base.metadata.tables.keys()}
+        missing = required.difference(available)
+        if missing:
+            raise RuntimeError(
+                "database migrations are not current; missing tables: "
+                + ", ".join(sorted(missing))
+            )
+
+        applied = set(MigrationContext.configure(connection).get_current_heads())
+        if applied != expected:
+            raise RuntimeError(
+                "database migrations are not current; expected revision(s) "
+                + ", ".join(sorted(expected))
+                + "; found "
+                + (", ".join(sorted(applied)) or "none")
+            )
+
+        catalog_columns = inspector.get_multi_columns(filter_names=list(Base.metadata.tables))
+        missing_columns = []
+        for table in Base.metadata.sorted_tables:
+            names = {column["name"] for column in catalog_columns.get((table.schema, table.name), ())}
+            missing_columns.extend(
+                f"{table.name}.{column.name}" for column in table.columns if column.name not in names
+            )
+        if missing_columns:
+            raise RuntimeError(
+                "database schema does not match the recorded revision; missing columns: "
+                + ", ".join(sorted(missing_columns))
+            )
 
 
 def lock_stream(session: Session, identity: str) -> None:

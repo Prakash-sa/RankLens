@@ -7,7 +7,9 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import select, text
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import select
 
 from ranklens_enterprise.contracts import SegmentUpload
 from ranklens_enterprise.database import (
@@ -43,11 +45,15 @@ class EnterpriseRecoveryTests(unittest.TestCase):
         self.restore_engine = build_engine(self.restore_url)
         initialize_schema(self.source_engine)
         initialize_schema(self.restore_engine)
+        migrations = Config()
+        migrations.set_main_option(
+            "script_location",
+            str(Path(__file__).resolve().parents[1] / "python/ranklens_enterprise/migrations"),
+        )
         for engine in (self.source_engine, self.restore_engine):
             with engine.begin() as connection:
-                connection.execute(text(
-                    "CREATE TABLE alembic_version (version_num VARCHAR(64) NOT NULL)"
-                ))
+                migrations.attributes["connection"] = connection
+                command.stamp(migrations, "head")
         self.source_sessions = build_session_factory(self.source_engine)
         self.restore_sessions = build_session_factory(self.restore_engine)
         self.objects = LocalObjectStore(root / "objects")
