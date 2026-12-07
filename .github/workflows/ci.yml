@@ -22,8 +22,11 @@ jobs:
         run: python -m pip install '.[enterprise,test]'
       - name: Verify CLI installation
         run: ranklens --version
-      - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Configure with Open MPI wrappers
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DMPI_CXX_COMPILER=/usr/bin/mpicxx.openmpi
+          -DMPIEXEC_EXECUTABLE=/usr/bin/mpiexec.openmpi
       - name: Build
         run: cmake --build build --parallel 2
       - name: Test
@@ -36,6 +39,30 @@ jobs:
         run: |
           alembic -c alembic.ini upgrade head
           alembic -c alembic.ini check
+
+  mpich:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install MPICH and the PMIx launcher
+        run: sudo apt-get update && sudo apt-get install -y mpich libmpich-dev openmpi-bin
+      - name: Configure with MPICH and the PMIx launcher
+        # Ubuntu's MPICH library uses PMIx. Hydra launches singleton ranks here.
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DMPI_CXX_COMPILER=/usr/bin/mpicxx.mpich
+          -DMPIEXEC_EXECUTABLE=/usr/bin/mpiexec.openmpi
+      - name: Build
+        run: cmake --build build --parallel 2
+      - name: Test native integration
+        env:
+          OMPI_MCA_rmaps_base_oversubscribe: "1"
+        run: |
+          ctest --test-dir build --no-tests=error --output-on-failure -E 'ranklens_python_unit|ranklens_partitioned_requests_integration'
+          ctest --test-dir build --no-tests=error --output-on-failure -R '^ranklens_partitioned_requests_integration$'
 
   postgres:
     runs-on: ubuntu-24.04

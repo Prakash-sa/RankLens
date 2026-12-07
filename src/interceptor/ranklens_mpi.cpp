@@ -245,7 +245,7 @@ class Recorder {
 
     if (trace_events_) {
       event_stream_.open(rank_path("events.jsonl"), std::ios::out | std::ios::trunc);
-      if (!event_stream_) trace_events_ = false;
+      if (!event_stream_) writer_failed_.store(true, std::memory_order_release);
     }
     active_events_.reserve(event_buffer_capacity_);
     staging_events_.reserve(event_buffer_capacity_);
@@ -282,7 +282,8 @@ class Recorder {
 
       if (trace_events_) {
         const auto event_sequence = event_sequence_++;
-        if (events_accepted_ >= max_events_ || active_events_.size() >= event_buffer_capacity_) {
+        if (writer_failed_.load(std::memory_order_acquire) || events_accepted_ >= max_events_ ||
+            active_events_.size() >= event_buffer_capacity_) {
           ++events_dropped_;
         } else {
           active_events_.push_back(EventRecord{operation, event_sequence, timestamp, duration, safe_bytes, peer,
@@ -348,12 +349,14 @@ class Recorder {
   }
 
   void drain_events() {
-    if (!trace_events_ || !event_stream_) return;
+    if (!trace_events_) return;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       active_events_.swap(staging_events_);
     }
+    if (staging_events_.empty()) return;
     for (const auto& event : staging_events_) {
+      if (!event_stream_) break;
       event_stream_ << "{\"schema_version\":2,\"sequence\":" << event.sequence
                     << ",\"timestamp_ns\":" << event.timestamp_ns
                     << ",\"rank\":" << rank_ << ",\"operation\":\""
@@ -365,9 +368,17 @@ class Recorder {
                     << ",\"communicator\":" << event.communicator
                     << ",\"request_id\":" << event.request_id << "}\n";
     }
+    event_stream_.flush();
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
-      events_written_ += staging_events_.size();
+      if (event_stream_) {
+        events_written_ += staging_events_.size();
+      } else {
+        // A failed flush cannot establish which records in this batch reached
+        // the destination. Account for the entire batch as unconfirmed.
+        writer_failed_.store(true, std::memory_order_release);
+        events_dropped_ += staging_events_.size();
+      }
     }
     staging_events_.clear();
   }
@@ -384,7 +395,6 @@ class Recorder {
   void write_snapshot(bool complete, const char* capture_state, int finalize_return_code) {
     const auto state = capture_snapshot();
     const std::uint64_t runtime_ns = elapsed_ns(started_at_, Clock::now());
-    if (event_stream_) event_stream_.flush();
     std::ofstream summary(rank_path("summary.json.tmp"), std::ios::out | std::ios::trunc);
     if (!summary) return;
 
@@ -688,6 +698,13 @@ void record(const char* operation, Clock::time_point start, Clock::time_point en
   } catch (...) { /* Instrumentation must not unwind into the application. */ }
 }
 
+#if defined(RANKLENS_HAVE_MPI_PARTITIONED)
+// MPI implementations differ in whether this input pointer is const.
+template <typename Partitions>
+Partitions pready_list_partitions(int (*)(int, Partitions, MPI_Request));
+using PreadyListPartitions = decltype(pready_list_partitions(&MPI_Pready_list));
+#endif
+
 }  // namespace
 }  // namespace ranklens
 
@@ -923,7 +940,8 @@ int ranklens_MPI_Pready_range(int partition_low, int partition_high,
   return result;
 }
 
-int ranklens_MPI_Pready_list(int length, int partitions[], MPI_Request request) {
+int ranklens_MPI_Pready_list(int length, ranklens::PreadyListPartitions partitions,
+                            MPI_Request request) {
   const auto id = ranklens::request_id(ranklens::request_key(request));
   const auto start = ranklens::Clock::now();
   const int result = PMPI_Pready_list(length, partitions, request);
@@ -1237,7 +1255,9 @@ int MPI_Psend_init(const void* buffer, int partitions, MPI_Count count, MPI_Data
 int MPI_Precv_init(void* buffer, int partitions, MPI_Count count, MPI_Datatype datatype, int peer, int tag, MPI_Comm comm, MPI_Info info, MPI_Request* request) { return ranklens_MPI_Precv_init(buffer, partitions, count, datatype, peer, tag, comm, info, request); }
 int MPI_Pready(int partition, MPI_Request request) { return ranklens_MPI_Pready(partition, request); }
 int MPI_Pready_range(int partition_low, int partition_high, MPI_Request request) { return ranklens_MPI_Pready_range(partition_low, partition_high, request); }
-int MPI_Pready_list(int length, int partitions[], MPI_Request request) { return ranklens_MPI_Pready_list(length, partitions, request); }
+int MPI_Pready_list(int length, ranklens::PreadyListPartitions partitions, MPI_Request request) {
+  return ranklens_MPI_Pready_list(length, partitions, request);
+}
 int MPI_Parrived(MPI_Request request, int partition, int* flag) { return ranklens_MPI_Parrived(request, partition, flag); }
 #endif
 int MPI_Start(MPI_Request* request) { return ranklens_MPI_Start(request); }

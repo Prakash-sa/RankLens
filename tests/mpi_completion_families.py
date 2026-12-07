@@ -15,6 +15,7 @@ with tempfile.TemporaryDirectory() as temporary:
     assert run([launcher, "-n", "2", executable], Path(library), output) == 0
     result = analyze(output)
     assert result.complete
+    assert result.coverage["event_detail"] == "observed", result.coverage
     required = {"MPI_Testall", "MPI_Waitany", "MPI_Waitsome", "MPI_Testany", "MPI_Testsome"}
     assert required.issubset(result.operations)
     assert result.operations["MPI_Isend"].calls == 10
@@ -23,4 +24,4 @@ with tempfile.TemporaryDirectory() as temporary:
         events = [json.loads(line) for line in stream.read_text().splitlines()]
         opened = {event["request_id"] for event in events if event["operation"] in {"MPI_Isend", "MPI_Irecv"}}
         closed = {event["request_id"] for event in events if event["operation"].endswith("_complete")}
-        assert opened == closed
+        assert opened == closed, (stream.name, opened, closed)

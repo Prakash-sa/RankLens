@@ -393,7 +393,12 @@ def analyze(directory: Path, straggler_threshold: float = 1.20) -> AnalysisResul
         s.context.get("request_tracking_overflows", "0") != "0" for s in summaries
     )
     writer_failed = any(s.context.get("writer_failed") == "true" for s in summaries)
-    if events_dropped:
+    event_limit_reached = any(
+        s.context.get("events_dropped", "0") != "0"
+        and s.context.get("writer_failed") != "true"
+        for s in summaries
+    )
+    if event_limit_reached:
         warnings.append("event limit reached; communication edges and timeline are partial, operation totals remain complete")
     if request_overflow:
         warnings.append(
@@ -427,7 +432,7 @@ def analyze(directory: Path, straggler_threshold: float = 1.20) -> AnalysisResul
         coverage_reasons.append("capture_incomplete")
     if not event_paths:
         coverage_reasons.append("event_stream_unavailable")
-    if events_dropped:
+    if event_limit_reached:
         coverage_reasons.append("event_limit_reached")
     if writer_failed:
         coverage_reasons.append("event_writer_failed")

@@ -1,7 +1,9 @@
 #include <mpi.h>
 
 #include <array>
+#include <chrono>
 #include <iostream>
+#include <thread>
 
 namespace {
 
@@ -37,7 +39,10 @@ int main(int argc, char** argv) {
 
   post_pair(rank, 101, received, requests);
   int flag = 0;
-  while (!flag) MPI_Testall(2, requests.data(), &flag, MPI_STATUSES_IGNORE);
+  while (!flag) {
+    MPI_Testall(2, requests.data(), &flag, MPI_STATUSES_IGNORE);
+    if (!flag) std::this_thread::sleep_for(std::chrono::microseconds(50));
+  }
   verify(rank, 101, received);
 
   post_pair(rank, 102, received, requests);
@@ -67,6 +72,7 @@ int main(int argc, char** argv) {
     flag = 0;
     MPI_Testany(2, requests.data(), &index, &flag, MPI_STATUS_IGNORE);
     if (flag && index != MPI_UNDEFINED) ++completed_total;
+    else std::this_thread::sleep_for(std::chrono::microseconds(50));
   }
   verify(rank, 104, received);
 
@@ -77,6 +83,7 @@ int main(int argc, char** argv) {
     int indices[2] = {MPI_UNDEFINED, MPI_UNDEFINED};
     MPI_Testsome(2, requests.data(), &outcount, indices, MPI_STATUSES_IGNORE);
     if (outcount == MPI_UNDEFINED) break;
+    if (outcount == 0) std::this_thread::sleep_for(std::chrono::microseconds(50));
     completed_total += outcount;
   }
   if (completed_total != 2) MPI_Abort(MPI_COMM_WORLD, 105);
