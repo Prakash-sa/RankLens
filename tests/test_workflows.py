@@ -1,15 +1,22 @@
 import json
+import subprocess
 import tempfile
 import unittest
 import zipfile
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from ranklens.analyzer import analyze, TelemetryError
 from ranklens.demo import write_demo
 from ranklens.runner import run, RunnerError, discover_library
 from ranklens.workflows import bundle, benchmark, compare, catalog, export_csv
+
+
+HEALTHY_CAPTURE = SimpleNamespace(
+    complete=True, coverage={"event_detail": "observed", "request_lifecycle": "observed"}
+)
 
 
 class WorkflowTests(unittest.TestCase):
@@ -111,7 +118,7 @@ class WorkflowTests(unittest.TestCase):
                 patch("ranklens.workflows.time.perf_counter_ns", side_effect=lambda: next(timings))
             )
             stack.enter_context(
-                patch("ranklens.workflows.analyze", return_value=type("Capture", (), {"complete": True})())
+                patch("ranklens.workflows.analyze", return_value=HEALTHY_CAPTURE)
             )
             result = benchmark(
                 ["solver", "input.json"],
@@ -173,7 +180,7 @@ class WorkflowTests(unittest.TestCase):
                 patch("ranklens.workflows.time.perf_counter_ns", side_effect=lambda: next(timings))
             )
             stack.enter_context(
-                patch("ranklens.workflows.analyze", return_value=type("Capture", (), {"complete": True})())
+                patch("ranklens.workflows.analyze", return_value=HEALTHY_CAPTURE)
             )
             with self.assertRaisesRegex(ValueError, "acceptance gate failed"):
                 benchmark(
@@ -189,6 +196,36 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(saved["budget"]["passed"])
         self.assertFalse(saved["budget"]["conclusive"])
         self.assertEqual(saved["environment"]["ranklens_trace_events"], "1")
+
+    def test_benchmark_keeps_logs_and_rejects_incomplete_launch_evidence(self):
+        for failure, outcome, stdout in (
+            ("timeout", subprocess.TimeoutExpired(["solver"], 1, output=b"partial"), b"partial"),
+            ("launch_error", FileNotFoundError("solver"), b""),
+            ("nonzero_exit", subprocess.CompletedProcess(["solver"], 7, b"failed", b""), b"failed"),
+        ):
+            with self.subTest(failure=failure):
+                output = self.path / failure
+                with patch("ranklens.workflows.subprocess.run", side_effect=[outcome]):
+                    with self.assertRaisesRegex(ValueError, failure):
+                        benchmark(["solver"], Path("library.so"), output, warmups=1)
+                report = json.loads((output / "benchmark.json").read_text())
+                self.assertEqual(report["status"], "aborted")
+                self.assertFalse(report["budget"]["passed"])
+                self.assertEqual(report["trials"], [])
+                sample, = report["warmups"]
+                self.assertEqual(sample["failure"], failure)
+                self.assertEqual((output / sample["directory"] / "stdout.txt").read_bytes(), stdout)
+
+    def test_benchmark_rejects_invalid_instrumented_capture(self):
+        output = self.path / "invalid-capture"
+        completed = subprocess.CompletedProcess(["solver"], 0, b"ok", b"")
+        with patch("ranklens.workflows.subprocess.run", return_value=completed):
+            with self.assertRaisesRegex(ValueError, "invalid_capture"):
+                benchmark(["solver"], Path("library.so"), output, warmups=0)
+        report = json.loads((output / "benchmark.json").read_text())
+        self.assertEqual(len(report["trials"]), 2)
+        self.assertEqual(report["trials"][1]["failure"], "invalid_capture")
+        self.assertFalse(report["budget"]["conclusive"])
 
     def test_benchmark_does_not_pass_a_budget_with_too_few_pairs(self):
         class Completed:
@@ -211,7 +248,7 @@ class WorkflowTests(unittest.TestCase):
             stack.enter_context(
                 patch(
                     "ranklens.workflows.analyze",
-                    return_value=type("Capture", (), {"complete": True})(),
+                    return_value=HEALTHY_CAPTURE,
                 )
             )
             with self.assertRaisesRegex(ValueError, "inconclusive"):
@@ -256,7 +293,7 @@ class WorkflowTests(unittest.TestCase):
             stack.enter_context(
                 patch(
                     "ranklens.workflows.analyze",
-                    return_value=type("Capture", (), {"complete": True})(),
+                    return_value=HEALTHY_CAPTURE,
                 )
             )
             with self.assertRaisesRegex(ValueError, "acceptance gate failed"):
@@ -302,7 +339,7 @@ class WorkflowTests(unittest.TestCase):
             analyze_capture = stack.enter_context(
                 patch(
                     "ranklens.workflows.analyze",
-                    return_value=type("Capture", (), {"complete": True})(),
+                    return_value=HEALTHY_CAPTURE,
                 )
             )
             result = benchmark(
@@ -347,7 +384,7 @@ class WorkflowTests(unittest.TestCase):
             stack.enter_context(
                 patch(
                     "ranklens.workflows.analyze",
-                    return_value=type("Capture", (), {"complete": True})(),
+                    return_value=HEALTHY_CAPTURE,
                 )
             )
             with self.assertRaisesRegex(ValueError, "acceptance gate failed"):

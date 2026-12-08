@@ -18,7 +18,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional
 
-from .analyzer import analyze
+from .analyzer import analyze, TelemetryError
 from .report import render_html
 from .runner import instrumented_environment, _forward_macos_openmpi_environment
 
@@ -185,8 +185,30 @@ def benchmark(
         max_p95_added_time_ms,
     ):
         if budget is not None and (not math.isfinite(budget) or budget < 0):
-            raise ValueError("overhead budgets must be finite non-negative percentages")
+            raise ValueError("overhead budgets must be finite and non-negative")
     output.mkdir(parents=True, exist_ok=False)
+    report_path = output / "benchmark.json"
+    report = {
+        "command": list(command),
+        "mode": mode,
+        "warmup_pairs": warmups,
+        "repeats": repeats,
+        "warmups": [],
+        "trials": [],
+        "environment": {
+            "ranklens_trace_events": "1" if mode == "detail" else "0",
+            "python_hash_seed": os.environ.get("PYTHONHASHSEED", ""),
+            "operating_system": platform.system(),
+            "os_release": platform.release(),
+            "machine": platform.machine(),
+            "logical_cpu_count": os.cpu_count(),
+            "python_version": platform.python_version(),
+            "command_executable": shutil.which(str(command[0])),
+            "interceptor_path": str(library.resolve()),
+            "interceptor_sha256": _sha256_file(library),
+        },
+    }
+
     def run_sample(kind: str, index: int, instrumented: bool) -> dict:
         directory = output / f"{kind}-{index}-{'instrumented' if instrumented else 'baseline'}"
         directory.mkdir()
@@ -195,35 +217,65 @@ def benchmark(
             env["RANKLENS_TRACE_EVENTS"] = "1" if mode == "detail" else "0"
         launch = _forward_macos_openmpi_environment(command, env) if env else command
         started = time.perf_counter_ns()
-        completed = subprocess.run(
-            launch, env=env, capture_output=True, timeout=timeout, check=False
-        )
+        failure = None
+        return_code = None
+        try:
+            completed = subprocess.run(
+                launch, env=env, capture_output=True, timeout=timeout, check=False
+            )
+            stdout, stderr = completed.stdout, completed.stderr
+            return_code = completed.returncode
+            if return_code:
+                failure = "nonzero_exit"
+        except subprocess.TimeoutExpired as exc:
+            stdout, stderr = exc.stdout or b"", exc.stderr or b""
+            failure = "timeout"
+        except OSError as exc:
+            stdout, stderr = b"", str(exc).encode("utf-8", errors="replace")
+            failure = "launch_error"
         elapsed = time.perf_counter_ns() - started
-        (directory / "stdout.txt").write_bytes(completed.stdout)
-        (directory / "stderr.txt").write_bytes(completed.stderr)
-        if completed.returncode:
-            raise ValueError(f"benchmark {kind} failed ({completed.returncode}); inspect {directory}")
-        if instrumented:
-            captured = analyze(directory)
-            if not captured.complete:
-                raise ValueError(f"benchmark capture incomplete: {directory}")
-        return {
+        (directory / "stdout.txt").write_bytes(stdout)
+        (directory / "stderr.txt").write_bytes(stderr)
+        sample = {
             kind: index,
             "instrumented": instrumented,
+            "directory": directory.name,
             "elapsed_ns": elapsed,
-            "stdout_sha256": hashlib.sha256(completed.stdout).hexdigest(),
-            "stderr_sha256": hashlib.sha256(completed.stderr).hexdigest(),
+            "return_code": return_code,
+            "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
+            "stderr_sha256": hashlib.sha256(stderr).hexdigest(),
         }
+        if instrumented and failure is None:
+            try:
+                captured = analyze(directory)
+            except TelemetryError as exc:
+                failure = "invalid_capture"
+                sample["capture_error"] = str(exc)
+            else:
+                sample["coverage"] = captured.coverage
+                if not captured.complete:
+                    failure = "incomplete_summary"
+                elif mode == "detail" and (
+                    captured.coverage["event_detail"] != "observed"
+                    or captured.coverage["request_lifecycle"] == "partial"
+                ):
+                    failure = "incomplete_detail"
+        if failure is not None:
+            sample["failure"] = failure
+        return sample
 
-    warmup_samples = []
-    for warmup in range(warmups):
-        for instrumented in ([False, True] if warmup % 2 == 0 else [True, False]):
-            warmup_samples.append(run_sample("warmup", warmup, instrumented))
-
-    trials = []
-    for trial in range(repeats):
-        for instrumented in ([False, True] if trial % 2 == 0 else [True, False]):
-            trials.append(run_sample("trial", trial, instrumented))
+    for kind, key, count in (("warmup", "warmups", warmups), ("trial", "trials", repeats)):
+        for index in range(count):
+            for instrumented in ([False, True] if index % 2 == 0 else [True, False]):
+                sample = run_sample(kind, index, instrumented)
+                report[key].append(sample)
+                if "failure" in sample:
+                    report.update(status="aborted", budget={"conclusive": False, "passed": False})
+                    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+                    raise ValueError(
+                        f"benchmark aborted ({sample['failure']}); inspect {report_path}"
+                    )
+    trials = report["trials"]
     baseline = statistics.median(t["elapsed_ns"] for t in trials if not t["instrumented"])
     measured = statistics.median(t["elapsed_ns"] for t in trials if t["instrumented"])
     baseline_times = [t["elapsed_ns"] for t in trials if not t["instrumented"]]
@@ -313,12 +365,8 @@ def benchmark(
         ),
     }
     result = {
-        "command": list(command),
-        "mode": mode,
-        "warmup_pairs": warmups,
-        "warmups": warmup_samples,
-        "repeats": repeats,
-        "trials": trials,
+        **report,
+        "status": "completed",
         "baseline_median_ns": baseline,
         "instrumented_median_ns": measured,
         "overhead_percent": (measured / baseline - 1) * 100,
@@ -367,20 +415,8 @@ def benchmark(
             "wall-clock launcher time; stdout/stderr equality does not prove scientific "
             "equivalence; summary mode disables event tracing"
         ),
-        "environment": {
-            "ranklens_trace_events": "1" if mode == "detail" else "0",
-            "python_hash_seed": os.environ.get("PYTHONHASHSEED", ""),
-            "operating_system": platform.system(),
-            "os_release": platform.release(),
-            "machine": platform.machine(),
-            "logical_cpu_count": os.cpu_count(),
-            "python_version": platform.python_version(),
-            "command_executable": shutil.which(str(command[0])),
-            "interceptor_path": str(library.resolve()),
-            "interceptor_sha256": _sha256_file(library),
-        },
     }
-    (output / "benchmark.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    report_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     if not budget["passed"]:
         raise ValueError(
             "benchmark acceptance gate failed or evidence was inconclusive; "

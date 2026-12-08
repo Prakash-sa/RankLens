@@ -96,6 +96,12 @@ if(BUILD_TESTING AND RANKLENS_BUILD_TESTS)
     add_test(NAME ranklens_initialization_failure_integration COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi_initialization_failure.py
       ${MPIEXEC_EXECUTABLE} $<TARGET_FILE:ranklens_mpi> $<TARGET_FILE:ranklens_ping_pong>)
+    add_test(NAME ranklens_benchmark_integration COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi_benchmark.py
+      ${MPIEXEC_EXECUTABLE} $<TARGET_FILE:ranklens_mpi> $<TARGET_FILE:ranklens_ping_pong>)
+    set_tests_properties(ranklens_benchmark_integration PROPERTIES
+      ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/python"
+      TIMEOUT 120)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "/dev/full")
       add_test(NAME ranklens_event_write_failure_integration COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi_event_write_failure.py
