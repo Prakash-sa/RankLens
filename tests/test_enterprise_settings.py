@@ -81,6 +81,20 @@ class EnterpriseSettingsTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "TTL_SECONDS"):
                 Settings.from_environment()
 
+    def test_evidence_download_concurrency_limits(self) -> None:
+        environment = self.environment()
+        total = "RANKLENS_MAX_CONCURRENT_EVIDENCE_DOWNLOADS"
+        per_tenant = total + "_PER_TENANT"
+        with patch.dict("os.environ", {**environment, total: "3", per_tenant: "2"}, clear=True):
+            settings = Settings.from_environment()
+            self.assertEqual(settings.max_concurrent_evidence_downloads, 3)
+            self.assertEqual(settings.max_concurrent_evidence_downloads_per_tenant, 2)
+        for values in ({total: "0"}, {total: "33"}, {total: "2", per_tenant: "3"}, {per_tenant: "0"}):
+            with self.subTest(values=values):
+                with patch.dict("os.environ", {**environment, **values}, clear=True):
+                    with self.assertRaisesRegex(RuntimeError, total):
+                        Settings.from_environment()
+
     def test_rejects_unsafe_object_gc_audit_policy(self) -> None:
         environment = self.environment()
         environment["RANKLENS_OBJECT_GC_AUDIT_BATCH_SIZE"] = "0"

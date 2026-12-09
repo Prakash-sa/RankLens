@@ -4,8 +4,12 @@ import base64
 import hashlib
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Event
+
+from anyio import to_thread
 
 from fastapi.testclient import TestClient
 
@@ -109,7 +113,22 @@ class EnterpriseApiTests(unittest.TestCase):
             ),
             bootstrap_schema=True,
         )
-        self.client_context = TestClient(create_app(settings))
+        self.app = create_app(settings)
+        self.download_sending = Event()
+        self.release_download = Event()
+
+        async def hold_download_body(scope, receive, send):
+            async def paused_send(message):
+                if (message["type"] == "http.response.body"
+                        and message.get("body", b"").startswith(b'{"coverage_status"')):
+                    self.download_sending.set()
+                    if not await to_thread.run_sync(self.release_download.wait, 10):
+                        raise TimeoutError("test did not release the download body")
+                await send(message)
+
+            await self.app(scope, receive, paused_send)
+
+        self.client_context = TestClient(hold_download_body)
         self.client = self.client_context.__enter__()
 
     @staticmethod
@@ -1014,7 +1033,7 @@ class EnterpriseApiTests(unittest.TestCase):
             retained.json()["retention_expires_at"].startswith("2026-10-04T12:00:00")
         )
 
-        self.client.app.state.ingestion.place_attempt_hold(
+        self.app.state.ingestion.place_attempt_hold(
             "tenant-a",
             "cluster-a",
             "attempt-a",
@@ -1274,11 +1293,26 @@ class EnterpriseApiTests(unittest.TestCase):
             params={"cluster_id": "cluster-a"},
             headers=evidence_headers,
         )
-        report = self.client.get(
-            "/v1/reports/attempt-download/artifact",
-            params={"cluster_id": "cluster-a", "grant_id": report_grant.json()["grant_id"]},
-            headers=evidence_headers,
-        )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(
+                self.client.get, "/v1/reports/attempt-download/artifact",
+                params={"cluster_id": "cluster-a", "grant_id": report_grant.json()["grant_id"]},
+                headers=evidence_headers,
+            )
+            try:
+                self.assertTrue(self.download_sending.wait(5))
+                busy = self.client.get(
+                    "/v1/reports/attempt-download/artifact",
+                    params={"cluster_id": "cluster-a", "grant_id": parquet_grant.json()["grant_id"]},
+                    headers=evidence_headers,
+                )
+                self.assertEqual(busy.status_code, 429)
+                self.assertEqual(busy.headers["retry-after"], "1")
+                self.assertEqual(busy.json()["detail"]["code"], "evidence_download_capacity_exhausted")
+                self.assertEqual(self.client.get("/healthz").status_code, 200)
+            finally:
+                self.release_download.set()
+            report = pending.result(timeout=5)
         replay = self.client.get(
             "/v1/reports/attempt-download/artifact",
             params={"cluster_id": "cluster-a", "grant_id": report_grant.json()["grant_id"]},

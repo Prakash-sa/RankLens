@@ -70,6 +70,7 @@ from .database import (
     lock_stream,
 )
 from .ingestion import AdmissionError, IngestionService
+from .download_capacity import DownloadCapacity, DownloadCapacityCleanup
 from .integrity import IntegrityIncidentService
 from .notifications import IntegrityNotificationService
 from .scheduler import derive_allocation_timeline
@@ -1465,8 +1466,14 @@ def create_app(settings: Settings) -> FastAPI:
                 for row in rows
             ]
 
+    download_capacity = DownloadCapacity(
+        settings.max_concurrent_evidence_downloads,
+        settings.max_concurrent_evidence_downloads_per_tenant,
+    )
+
     @app.get("/v1/reports/{attempt_id}/artifact")
     def report_artifact(
+        request: Request,
         attempt_id: str = Path(
             min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$"
         ),
@@ -1478,6 +1485,7 @@ def create_app(settings: Settings) -> FastAPI:
     ) -> Response:
         if cluster_id not in principal.clusters:
             raise HTTPException(status_code=404, detail={"code": "cluster_not_found"})
+        download_capacity.acquire(request, principal.tenant_id)
         identity = (principal.tenant_id, cluster_id, attempt_id)
         download_id = str(uuid.uuid4())
         with sessions.begin() as session:
@@ -1644,6 +1652,8 @@ def create_app(settings: Settings) -> FastAPI:
             **asdict(aggregate),
         )
 
+    # Wrap the response pipeline so slots are held through ASGI delivery.
+    app.add_middleware(DownloadCapacityCleanup, capacity=download_capacity)
     return app
 
 

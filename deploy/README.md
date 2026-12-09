@@ -36,6 +36,13 @@ same authenticated tenant and cluster. Keep both identities separate and retain 
 with the incident or customer request that authorized the export. Keep the default size limit unless
 the deployment has an approved memory and egress budget.
 
+Each API process defaults to four in-flight downloads, with one per tenant.
+Set `RANKLENS_MAX_CONCURRENT_EVIDENCE_DOWNLOADS` and
+`RANKLENS_MAX_CONCURRENT_EVIDENCE_DOWNLOADS_PER_TENANT` to tune these limits.
+If capacity is exhausted, the API returns HTTP 429 with `Retry-After`; the grant
+remains available for a later attempt. Budget memory for buffered downloads in
+each API process, including temporary copies during checksum verification.
+
 Retention administrators can also create append-only cluster policy revisions. A new revision
 applies to new attempts only, so later edits never silently rewrite an existing attempt's fixed
 expiry. An administrator can migrate attempts from one named revision to another only through the

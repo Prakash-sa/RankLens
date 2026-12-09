@@ -1,5 +1,6 @@
 .git
 .github
+.ranklens-agent/private/
 .venv
 .nodeenv
 build

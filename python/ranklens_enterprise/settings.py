@@ -61,6 +61,8 @@ class Settings:
     integrity_webhook_key_id: Optional[str] = None
     integrity_webhook_timeout_seconds: int = 10
     bootstrap_schema: bool = False
+    max_concurrent_evidence_downloads: int = 4
+    max_concurrent_evidence_downloads_per_tenant: int = 1
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -167,8 +169,12 @@ class Settings:
                     "RANKLENS_MAX_EVIDENCE_DOWNLOAD_BYTES", str(64 * 1024 * 1024)
                 )
             )
+            max_downloads = int(os.environ.get("RANKLENS_MAX_CONCURRENT_EVIDENCE_DOWNLOADS", "4"))
+            max_tenant_downloads = int(
+                os.environ.get("RANKLENS_MAX_CONCURRENT_EVIDENCE_DOWNLOADS_PER_TENANT", "1")
+            )
         except ValueError as exc:
-            raise RuntimeError("lifecycle timing settings must be integers") from exc
+            raise RuntimeError("lifecycle and download limit settings must be integers") from exc
         if reservation_ttl < 60 or reservation_ttl > 86400:
             raise RuntimeError("RANKLENS_RESERVATION_TTL_SECONDS must be within [60, 86400]")
         if reservation_sweep < 1 or reservation_sweep > 3600:
@@ -272,11 +278,18 @@ class Settings:
             raise RuntimeError(
                 "RANKLENS_MAX_EVIDENCE_DOWNLOAD_BYTES must be within [1048576, 1073741824]"
             )
+        if not 1 <= max_tenant_downloads <= max_downloads <= 32:
+            raise RuntimeError(
+                "RANKLENS_MAX_CONCURRENT_EVIDENCE_DOWNLOADS limits must satisfy "
+                "1 <= per tenant <= total <= 32"
+            )
         return cls(
             database_url=database_url,
             object_root=Path(object_root),
             machine_credentials=tuple(credentials),
             max_evidence_download_bytes=max_evidence_download,
+            max_concurrent_evidence_downloads=max_downloads,
+            max_concurrent_evidence_downloads_per_tenant=max_tenant_downloads,
             reservation_ttl_seconds=reservation_ttl,
             reservation_sweep_seconds=reservation_sweep,
             object_gc_grace_seconds=object_gc_grace,
