@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -34,6 +35,7 @@ const (
 )
 
 var errCollectionPressure = errors.New("collection paused by node budget")
+var receiptIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 type config struct {
 	CaptureDir          string
@@ -90,8 +92,9 @@ type nodeBudgetSnapshot struct {
 }
 
 type durableReceipt struct {
-	ReceiptID string `json:"receipt_id"`
-	Status    string `json:"status"`
+	ReceiptID     string `json:"receipt_id"`
+	Status        string `json:"status"`
+	PayloadSHA256 string `json:"payload_sha256"`
 }
 
 type agent struct {
@@ -587,9 +590,19 @@ func (a *agent) drain() error {
 	}
 	sort.Strings(entries)
 	for _, path := range entries {
-		content, err := os.ReadFile(path)
+		content, err := readBoundedFile(path, 13*1024*1024)
 		if err != nil {
 			return err
+		}
+		var expected struct {
+			PayloadSHA256 string `json:"payload_sha256"`
+		}
+		if err := json.Unmarshal(content, &expected); err != nil {
+			return fmt.Errorf("decode pending segment: %w", err)
+		}
+		digest, err := hex.DecodeString(expected.PayloadSHA256)
+		if err != nil || len(digest) != sha256.Size {
+			return errors.New("pending segment does not declare a valid checksum")
 		}
 		request, err := http.NewRequest(http.MethodPost, strings.TrimRight(a.config.APIURL, "/")+"/v1/segments", bytes.NewReader(content))
 		if err != nil {
@@ -602,7 +615,8 @@ func (a *agent) drain() error {
 		if err != nil {
 			return err
 		}
-		body, readErr := io.ReadAll(io.LimitReader(response.Body, 64*1024))
+		const maxReceiptBytes = 64 * 1024
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, maxReceiptBytes+1))
 		response.Body.Close()
 		if readErr != nil {
 			return readErr
@@ -610,9 +624,16 @@ func (a *agent) drain() error {
 		if response.StatusCode != http.StatusCreated && response.StatusCode != http.StatusOK {
 			return &uploadRejected{status: response.StatusCode, retryAfter: response.Header.Get("Retry-After")}
 		}
+		if len(body) > maxReceiptBytes {
+			return errors.New("ingest receipt exceeds the response size limit")
+		}
 		var receipt durableReceipt
-		if err := json.Unmarshal(body, &receipt); err != nil || receipt.Status != "DURABLE" || receipt.ReceiptID == "" {
+		if err := json.Unmarshal(body, &receipt); err != nil || receipt.Status != "DURABLE" ||
+			!receiptIDPattern.MatchString(receipt.ReceiptID) {
 			return errors.New("ingest response did not contain a durable receipt")
+		}
+		if receipt.PayloadSHA256 != expected.PayloadSHA256 {
+			return errors.New("ingest receipt checksum did not match the pending segment")
 		}
 		receiptPath := filepath.Join(a.config.SpoolDir, "receipts", receipt.ReceiptID+".json")
 		if err := writeAtomic(receiptPath, append(body, '\n'), 0o640); err != nil {

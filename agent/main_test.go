@@ -44,7 +44,7 @@ func TestFullSpoolRecoversAfterBackpressure(t *testing.T) {
 			http.Error(w, "busy", http.StatusTooManyRequests)
 			return
 		}
-		fmt.Fprintf(w, `{"receipt_id":"receipt-%d","status":"DURABLE"}`, attempt)
+		fmt.Fprintf(w, `{"receipt_id":"receipt-%d","status":"DURABLE","payload_sha256":%q}`, attempt, segment.PayloadSHA256)
 	}))
 	defer server.Close()
 	a, err := newAgent(config{
@@ -162,7 +162,7 @@ func TestCollectSpoolAndDurableDrain(t *testing.T) {
 		index := requests.Add(1)
 		response.Header().Set("Content-Type", "application/json")
 		response.WriteHeader(http.StatusCreated)
-		fmt.Fprintf(response, `{"receipt_id":"receipt-%d","status":"DURABLE"}`, index)
+		fmt.Fprintf(response, `{"receipt_id":"receipt-%d","status":"DURABLE","payload_sha256":%q}`, index, segment.PayloadSHA256)
 	}))
 	defer server.Close()
 
@@ -235,6 +235,66 @@ func TestTransportSafetyChecks(t *testing.T) {
 	}
 	if _, err := readToken(link); err == nil {
 		t.Fatal("expected token symlink to be rejected")
+	}
+}
+
+func TestDrainRequiresReceiptForPendingPayload(t *testing.T) {
+	root := t.TempDir()
+	token := filepath.Join(root, "token")
+	if err := os.WriteFile(token, []byte(strings.Repeat("x", 32)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var attempt atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var segment segmentUpload
+		if err := json.NewDecoder(r.Body).Decode(&segment); err != nil {
+			http.Error(w, "invalid segment", http.StatusBadRequest)
+			return
+		}
+		id, digest := "receipt-1", segment.PayloadSHA256
+		switch attempt.Add(1) {
+		case 1:
+			digest = strings.Repeat("0", 64)
+		case 2:
+			id = "invalid receipt id"
+		case 3:
+			defer fmt.Fprint(w, strings.Repeat(" ", 64*1024))
+		}
+		fmt.Fprintf(w, `{"receipt_id":%q,"status":"DURABLE","payload_sha256":%q}`, id, digest)
+	}))
+	defer server.Close()
+	a, err := newAgent(config{
+		SpoolDir: root, TokenFile: token, APIURL: server.URL, ClusterID: "cluster",
+		AttemptID: "attempt", ProducerID: "agent", MaxSpoolBytes: defaultSpoolMax,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.spoolPayload("mpi-events", []byte("{\"rank\":0}\n"), 1); err != nil {
+		t.Fatal(err)
+	}
+	receipt := filepath.Join(root, "receipts", "receipt-1.json")
+	for _, want := range []string{"checksum", "durable receipt", "size limit"} {
+		if err := a.drain(); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("expected %q rejection, got %v", want, err)
+		}
+		pending, err := filepath.Glob(filepath.Join(root, "pending", "*.segment.json"))
+		if err != nil || len(pending) != 1 {
+			t.Fatalf("unverified receipt removed pending segment: %v", err)
+		}
+		if _, err := os.Stat(receipt); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unverified receipt was persisted: %v", err)
+		}
+	}
+	if err := a.drain(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(receipt); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := filepath.Glob(filepath.Join(root, "pending", "*.segment.json"))
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("verified receipt did not clear pending segment: %v", err)
 	}
 }
 
