@@ -11,23 +11,29 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	mathrand "math/rand"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
 const (
-	maxRecordBytes  = 1 << 20
-	maxSummaryBytes = 1 << 20
-	maxSegmentBytes = 8 << 20
-	defaultSpoolMax = 1 << 30
+	maxRecordBytes   = 1 << 20
+	maxSummaryBytes  = 1 << 20
+	maxSegmentBytes  = 8 << 20
+	defaultSpoolMax  = 1 << 30
+	maxUploadBackoff = time.Minute
+	maxRetryAfter    = 5 * time.Minute
 )
+
+var errCollectionPressure = errors.New("collection paused by node budget")
 
 type config struct {
 	CaptureDir          string
@@ -89,9 +95,11 @@ type durableReceipt struct {
 }
 
 type agent struct {
-	config config
-	state  agentState
-	client *http.Client
+	config        config
+	state         agentState
+	client        *http.Client
+	uploadRetryAt time.Time
+	uploadBackoff time.Duration
 }
 
 func randomID() (string, error) {
@@ -245,12 +253,12 @@ func (a *agent) enforceNodeBudgets() (nodeBudgetSnapshot, error) {
 	}
 	if a.config.MaxAgentMemoryBytes > 0 {
 		if snapshot.AgentMemoryBytes > a.config.MaxAgentMemoryBytes {
-			return snapshot, fmt.Errorf("agent memory budget exceeded: used=%d limit=%d", snapshot.AgentMemoryBytes, a.config.MaxAgentMemoryBytes)
+			return snapshot, fmt.Errorf("%w: agent memory budget exceeded: used=%d limit=%d", errCollectionPressure, snapshot.AgentMemoryBytes, a.config.MaxAgentMemoryBytes)
 		}
 	}
 	if a.config.MinSpoolFreeBytes > 0 {
 		if snapshot.SpoolFreeBytes < a.config.MinSpoolFreeBytes {
-			return snapshot, fmt.Errorf("spool filesystem free budget violated: free=%d required=%d", snapshot.SpoolFreeBytes, a.config.MinSpoolFreeBytes)
+			return snapshot, fmt.Errorf("%w: spool filesystem free budget violated: free=%d required=%d", errCollectionPressure, snapshot.SpoolFreeBytes, a.config.MinSpoolFreeBytes)
 		}
 	}
 	return snapshot, nil
@@ -305,7 +313,7 @@ func (a *agent) spoolPayload(streamID string, payload []byte, records int) error
 			return err
 		}
 		if int64(len(encoded)) > a.config.MaxSpoolBytes-used {
-			return fmt.Errorf("spool quota exceeded: used=%d limit=%d", used, a.config.MaxSpoolBytes)
+			return fmt.Errorf("%w: spool quota exceeded: used=%d limit=%d", errCollectionPressure, used, a.config.MaxSpoolBytes)
 		}
 		if err := writeAtomic(path, encoded, 0o640); err != nil {
 			return err
@@ -514,6 +522,54 @@ func validateEndpoint(raw string) error {
 	return errors.New("non-loopback API endpoints require HTTPS")
 }
 
+type uploadRejected struct {
+	status     int
+	retryAfter string
+}
+
+func (e *uploadRejected) Error() string {
+	return fmt.Sprintf("ingest returned HTTP %d; pending segment retained", e.status)
+}
+
+func retryAfterDelay(value string, now time.Time) time.Duration {
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil {
+		return time.Duration(min(seconds, uint64(maxRetryAfter/time.Second))) * time.Second
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		return min(maxRetryAfter, max(0, when.Sub(now)))
+	}
+	return 0
+}
+
+func (a *agent) cycle(now func() time.Time) (warning, fatal error) {
+	collectionErr := a.collect()
+	if collectionErr != nil && !errors.Is(collectionErr, errCollectionPressure) {
+		return nil, collectionErr
+	}
+	if !a.config.Once && now().Before(a.uploadRetryAt) {
+		return nil, nil
+	}
+	uploadErr := a.drain()
+	if a.config.Once {
+		return nil, errors.Join(collectionErr, uploadErr)
+	}
+	if uploadErr == nil {
+		a.uploadBackoff = 0
+		a.uploadRetryAt = time.Time{}
+	} else {
+		a.uploadBackoff = min(maxUploadBackoff, max(time.Second, 2*a.uploadBackoff))
+		// Equal jitter limits synchronized retries while keeping delay bounded.
+		delay := a.uploadBackoff/2 + time.Duration(mathrand.Int63n(int64(a.uploadBackoff/2)))
+		var rejected *uploadRejected
+		failedAt := now()
+		if errors.As(uploadErr, &rejected) {
+			delay = max(delay, retryAfterDelay(rejected.retryAfter, failedAt))
+		}
+		a.uploadRetryAt = failedAt.Add(delay)
+	}
+	return errors.Join(collectionErr, uploadErr), nil
+}
+
 func (a *agent) drain() error {
 	if a.config.APIURL == "" {
 		return nil
@@ -552,7 +608,7 @@ func (a *agent) drain() error {
 			return readErr
 		}
 		if response.StatusCode != http.StatusCreated && response.StatusCode != http.StatusOK {
-			return fmt.Errorf("ingest returned %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
+			return &uploadRejected{status: response.StatusCode, retryAfter: response.Header.Get("Retry-After")}
 		}
 		var receipt durableReceipt
 		if err := json.Unmarshal(body, &receipt); err != nil || receipt.Status != "DURABLE" || receipt.ReceiptID == "" {
@@ -595,15 +651,13 @@ func main() {
 		os.Exit(1)
 	}
 	for {
-		if err := instance.collect(); err != nil {
-			fmt.Fprintln(os.Stderr, err)
+		warning, fatal := instance.cycle(time.Now)
+		if fatal != nil {
+			fmt.Fprintln(os.Stderr, fatal)
 			os.Exit(1)
 		}
-		if err := instance.drain(); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			if configuration.Once {
-				os.Exit(1)
-			}
+		if warning != nil {
+			fmt.Fprintln(os.Stderr, warning)
 		}
 		if configuration.Once {
 			return

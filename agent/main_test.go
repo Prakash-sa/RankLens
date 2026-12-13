@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,111 @@ import (
 	"testing"
 	"time"
 )
+
+func TestFullSpoolRecoversAfterBackpressure(t *testing.T) {
+	root := t.TempDir()
+	capture := filepath.Join(root, "capture")
+	if err := os.Mkdir(capture, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	events := filepath.Join(capture, "rank-00000-events.jsonl")
+	token := filepath.Join(root, "token")
+	if err := os.WriteFile(token, []byte(strings.Repeat("x", 32)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first := "{\"rank\":0}\n"
+	if err := os.WriteFile(events, []byte(first), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	sequences := make(chan uint64, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var segment segmentUpload
+		if err := json.NewDecoder(r.Body).Decode(&segment); err != nil {
+			http.Error(w, "invalid segment", http.StatusBadRequest)
+			return
+		}
+		attempt := requests.Add(1)
+		sequences <- segment.FirstSequence
+		if attempt == 1 {
+			w.Header().Set("Retry-After", "3")
+			http.Error(w, "busy", http.StatusTooManyRequests)
+			return
+		}
+		fmt.Fprintf(w, `{"receipt_id":"receipt-%d","status":"DURABLE"}`, attempt)
+	}))
+	defer server.Close()
+	a, err := newAgent(config{
+		CaptureDir: capture, SpoolDir: filepath.Join(root, "spool"), TokenFile: token,
+		APIURL: server.URL, ClusterID: "cluster", AttemptID: "attempt", ProducerID: "agent",
+		MaxSpoolBytes: defaultSpoolMax,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.collect(); err != nil {
+		t.Fatal(err)
+	}
+	pending := filepath.Join(a.config.SpoolDir, "pending")
+	a.config.MaxSpoolBytes, err = directoryBytes(pending, defaultSpoolMax)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep room for small changes in the node-budget numbers in the next envelope.
+	a.config.MaxSpoolBytes += 64
+	if err := os.WriteFile(events, []byte(first+first), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	current := time.Now()
+	now := func() time.Time { return current }
+	if warning, fatal := a.cycle(now); fatal != nil || !errors.Is(warning, errCollectionPressure) {
+		t.Fatalf("expected recoverable spool pressure, warning=%v fatal=%v", warning, fatal)
+	}
+	if a.state.Files[filepath.Base(events)].Offset != int64(len(first)) {
+		t.Fatal("pressure advanced the capture cursor")
+	}
+	if delay := a.uploadRetryAt.Sub(current); delay != 3*time.Second {
+		t.Fatalf("expected server backoff, got %v", delay)
+	}
+	current = current.Add(2 * time.Second)
+	if _, fatal := a.cycle(now); fatal != nil || requests.Load() != 1 {
+		t.Fatalf("agent retried before deadline: requests=%d fatal=%v", requests.Load(), fatal)
+	}
+	current = current.Add(time.Second)
+	if _, fatal := a.cycle(now); fatal != nil || requests.Load() != 2 {
+		t.Fatalf("pending segment did not drain: requests=%d fatal=%v", requests.Load(), fatal)
+	}
+	if warning, fatal := a.cycle(now); warning != nil || fatal != nil || requests.Load() != 3 {
+		t.Fatalf("collection did not resume: warning=%v fatal=%v requests=%d", warning, fatal, requests.Load())
+	}
+	for _, expected := range []uint64{0, 0, 1} {
+		if actual := <-sequences; actual != expected {
+			t.Fatalf("expected sequence %d, got %d", expected, actual)
+		}
+	}
+	if a.uploadBackoff != 0 || !a.uploadRetryAt.IsZero() {
+		t.Fatal("successful upload did not reset backoff")
+	}
+	receipts, err := os.ReadDir(filepath.Join(a.config.SpoolDir, "receipts"))
+	if err != nil || len(receipts) != 2 {
+		t.Fatalf("expected two durable receipts, got %d: %v", len(receipts), err)
+	}
+}
+
+func TestRetryAfterDelay(t *testing.T) {
+	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	for header, expected := range map[string]time.Duration{
+		"3":           3 * time.Second,
+		"99999999999": maxRetryAfter,
+		now.Add(time.Minute).Format(http.TimeFormat):  time.Minute,
+		now.Add(-time.Minute).Format(http.TimeFormat): 0,
+		"invalid": 0,
+	} {
+		if actual := retryAfterDelay(header, now); actual != expected {
+			t.Errorf("Retry-After %q: got %v, want %v", header, actual, expected)
+		}
+	}
+}
 
 func TestCollectSpoolAndDurableDrain(t *testing.T) {
 	root := t.TempDir()
