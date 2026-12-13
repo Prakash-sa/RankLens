@@ -1,6 +1,6 @@
 FROM golang:1.22-alpine AS build
 WORKDIR /src
-COPY agent/go.mod agent/main.go ./
+COPY agent/go.mod agent/main.go agent/spool_journal.go ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/ranklens-agent .
 
 FROM alpine:3.20

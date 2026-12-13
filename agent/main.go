@@ -29,6 +29,7 @@ const (
 	maxRecordBytes   = 1 << 20
 	maxSummaryBytes  = 1 << 20
 	maxSegmentBytes  = 8 << 20
+	maxEnvelopeBytes = 13 << 20
 	defaultSpoolMax  = 1 << 30
 	maxUploadBackoff = time.Minute
 	maxRetryAfter    = 5 * time.Minute
@@ -141,7 +142,11 @@ func writeAtomic(path string, content []byte, mode os.FileMode) error {
 	if err := os.Rename(temporaryName, path); err != nil {
 		return err
 	}
-	directory, err := os.Open(filepath.Dir(path))
+	return syncDirectory(filepath.Dir(path))
+}
+
+func syncDirectory(path string) error {
+	directory, err := os.Open(path)
 	if err != nil {
 		return err
 	}
@@ -206,11 +211,15 @@ func newAgent(configuration config) (*agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &agent{
+	instance := &agent{
 		config: configuration,
 		state:  state,
 		client: &http.Client{Timeout: 30 * time.Second},
-	}, nil
+	}
+	if err := instance.recoverSpoolWrite(); err != nil {
+		return nil, fmt.Errorf("recover spool write: %w", err)
+	}
+	return instance, nil
 }
 
 func agentMemoryBytes() int64 {
@@ -267,7 +276,7 @@ func (a *agent) enforceNodeBudgets() (nodeBudgetSnapshot, error) {
 	return snapshot, nil
 }
 
-func (a *agent) spoolPayload(streamID string, payload []byte, records int) error {
+func (a *agent) spoolPayload(streamID string, payload []byte, records int, cursor *captureAdvance) error {
 	if records <= 0 || len(payload) == 0 {
 		return nil
 	}
@@ -303,10 +312,8 @@ func (a *agent) spoolPayload(streamID string, payload []byte, records int) error
 	if err != nil {
 		return err
 	}
-	streamDigest := sha256.Sum256([]byte(streamID))
-	name := fmt.Sprintf("%s-%020d-%020d.segment.json", hex.EncodeToString(streamDigest[:4]), first, last)
-	path := filepath.Join(a.config.SpoolDir, "pending", name)
-	if existing, err := os.ReadFile(path); err == nil {
+	path := a.segmentPath(upload)
+	if existing, err := readBoundedFile(path, maxEnvelopeBytes); err == nil {
 		if !bytes.Equal(existing, encoded) {
 			return errors.New("existing spool range has different content")
 		}
@@ -318,10 +325,21 @@ func (a *agent) spoolPayload(streamID string, payload []byte, records int) error
 		if int64(len(encoded)) > a.config.MaxSpoolBytes-used {
 			return fmt.Errorf("%w: spool quota exceeded: used=%d limit=%d", errCollectionPressure, used, a.config.MaxSpoolBytes)
 		}
-		if err := writeAtomic(path, encoded, 0o640); err != nil {
+	} else {
+		return err
+	}
+	if cursor != nil {
+		entry := spoolWrite{Advance: *cursor, Envelope: encoded}
+		journal, err := json.Marshal(entry)
+		if err != nil {
 			return err
 		}
-	} else {
+		if err := writeAtomic(a.spoolJournalPath(), journal, 0o640); err != nil {
+			return err
+		}
+		return a.finishSpoolWrite(entry, upload)
+	}
+	if err := writeAtomic(path, encoded, 0o640); err != nil {
 		return err
 	}
 	a.state.NextSequence[streamID] = last + 1
@@ -437,12 +455,8 @@ func (a *agent) collect() error {
 			if err != nil {
 				return err
 			}
-			if err := a.spoolPayload("rank-summary", payload, 1); err != nil {
-				return err
-			}
 			cursor.Digest = rendered
-			a.state.Files[name] = cursor
-			if err := saveState(a.config.SpoolDir, a.state); err != nil {
+			if err := a.spoolPayload("rank-summary", payload, 1, &captureAdvance{name, cursor}); err != nil {
 				return err
 			}
 		case strings.HasSuffix(name, "-events.jsonl"):
@@ -475,12 +489,8 @@ func (a *agent) collect() error {
 			if records == 0 {
 				continue
 			}
-			if err := a.spoolPayload("mpi-events", payload, records); err != nil {
-				return err
-			}
 			cursor.Offset += int64(len(payload))
-			a.state.Files[name] = cursor
-			if err := saveState(a.config.SpoolDir, a.state); err != nil {
+			if err := a.spoolPayload("mpi-events", payload, records, &captureAdvance{name, cursor}); err != nil {
 				return err
 			}
 		}
@@ -590,7 +600,7 @@ func (a *agent) drain() error {
 	}
 	sort.Strings(entries)
 	for _, path := range entries {
-		content, err := readBoundedFile(path, 13*1024*1024)
+		content, err := readBoundedFile(path, maxEnvelopeBytes)
 		if err != nil {
 			return err
 		}
@@ -666,6 +676,12 @@ func main() {
 		fmt.Fprintln(os.Stderr, "capture-dir, spool-dir, and interval >=100ms are required")
 		os.Exit(2)
 	}
+	lock, err := lockSpool(configuration.SpoolDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer lock.Close()
 	instance, err := newAgent(configuration)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

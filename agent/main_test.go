@@ -270,7 +270,7 @@ func TestDrainRequiresReceiptForPendingPayload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.spoolPayload("mpi-events", []byte("{\"rank\":0}\n"), 1); err != nil {
+	if err := a.spoolPayload("mpi-events", []byte("{\"rank\":0}\n"), 1, nil); err != nil {
 		t.Fatal(err)
 	}
 	receipt := filepath.Join(root, "receipts", "receipt-1.json")
@@ -311,7 +311,7 @@ func TestSpoolAndSummaryBudgets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := instance.spoolPayload("events", []byte("{\"value\":1}\n"), 1); err == nil || !strings.Contains(err.Error(), "spool quota") {
+	if err := instance.spoolPayload("events", []byte("{\"value\":1}\n"), 1, nil); err == nil || !strings.Contains(err.Error(), "spool quota") {
 		t.Fatalf("expected spool quota rejection, got %v", err)
 	}
 	large := filepath.Join(root, "large-summary.json")
@@ -339,7 +339,7 @@ func TestNodeAdmissionBudgets(t *testing.T) {
 	}
 
 	instance.config.MaxAgentMemoryBytes = 1
-	if err := instance.spoolPayload("events", []byte("{\"value\":1}\n"), 1); err == nil || !strings.Contains(err.Error(), "agent memory budget") {
+	if err := instance.spoolPayload("events", []byte("{\"value\":1}\n"), 1, nil); err == nil || !strings.Contains(err.Error(), "agent memory budget") {
 		t.Fatalf("expected memory budget rejection, got %v", err)
 	}
 	pending, _ := filepath.Glob(filepath.Join(spool, "pending", "*.segment.json"))
@@ -349,7 +349,7 @@ func TestNodeAdmissionBudgets(t *testing.T) {
 
 	instance.config.MaxAgentMemoryBytes = 0
 	instance.config.MinSpoolFreeBytes = int64(^uint64(0) >> 1)
-	if err := instance.spoolPayload("events", []byte("{\"value\":1}\n"), 1); err == nil || !strings.Contains(err.Error(), "spool filesystem free budget") {
+	if err := instance.spoolPayload("events", []byte("{\"value\":1}\n"), 1, nil); err == nil || !strings.Contains(err.Error(), "spool filesystem free budget") {
 		t.Fatalf("expected free-space budget rejection, got %v", err)
 	}
 	pending, _ = filepath.Glob(filepath.Join(spool, "pending", "*.segment.json"))
