@@ -60,6 +60,8 @@ jobs:
       - name: Test native integration
         env:
           OMPI_MCA_rmaps_base_oversubscribe: "1"
+          # Single-node CI does not require RDMA or a working verbs device.
+          UCX_TLS: "tcp,sm,self"
         run: |
           ctest --test-dir build --no-tests=error --output-on-failure -E 'ranklens_python_unit|ranklens_partitioned_requests_integration'
           ctest --test-dir build --no-tests=error --output-on-failure -R '^ranklens_partitioned_requests_integration$'
