@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 import uuid
+import zlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
@@ -163,6 +164,20 @@ class IngestionService:
             payload = base64.b64decode(segment.payload_base64, validate=True)
         except (binascii.Error, ValueError) as exc:
             raise AdmissionError("invalid_payload_encoding", "payload_base64 is invalid") from exc
+        if segment.compression == "gzip":
+            decoder = zlib.decompressobj(wbits=31)
+            try:
+                # One byte beyond the declared size identifies oversized
+                # output without expanding the rest of the stream.
+                payload = decoder.decompress(payload, segment.expanded_size_bytes + 1)
+            except zlib.error as exc:
+                raise AdmissionError("invalid_compressed_payload", "invalid gzip member") from exc
+            if len(payload) > segment.expanded_size_bytes:
+                raise AdmissionError("expanded_size_mismatch", "gzip output exceeds expanded_size_bytes")
+            if not decoder.eof or decoder.unused_data:
+                raise AdmissionError(
+                    "invalid_compressed_payload", "expected exactly one complete gzip member"
+                )
         if len(payload) != segment.expanded_size_bytes:
             raise AdmissionError("expanded_size_mismatch", "expanded_size_bytes does not match payload")
         digest = hashlib.sha256(payload).hexdigest()

@@ -42,7 +42,7 @@ class SegmentUpload(BaseModel):
     last_sequence: int = Field(ge=0, le=2**63 - 1)
     record_count: int = Field(ge=1, le=10_000_000)
     deletion_generation: int = Field(ge=0, le=2**63 - 1)
-    compression: Literal["identity"] = "identity"
+    compression: Literal["identity", "gzip"] = "identity"
     content_type: Literal["application/x-ndjson"] = "application/x-ndjson"
     expanded_size_bytes: int = Field(ge=1, le=8 * 1024 * 1024)
     payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")

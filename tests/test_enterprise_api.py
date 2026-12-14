@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import tempfile
 import unittest
@@ -355,6 +356,44 @@ class EnterpriseApiTests(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 422)
+
+    def test_gzip_segments_are_bounded_and_replay_across_encodings(self) -> None:
+        headers = {"authorization": f"Bearer {self.token}"}
+        identity = self.request_body()
+        payload = base64.b64decode(identity["payload_base64"])
+        compressed = gzip.compress(payload)
+
+        def upload(wire, **overrides):
+            body = {
+                **identity,
+                "compression": "gzip",
+                "payload_base64": base64.b64encode(wire).decode("ascii"),
+                **overrides,
+            }
+            return self.client.post("/v1/segments", json=body, headers=headers)
+
+        for wire, overrides, code in (
+            (compressed[:-1], {}, "invalid_compressed_payload"),
+            (compressed + compressed, {}, "invalid_compressed_payload"),
+            (compressed + b"x", {}, "invalid_compressed_payload"),
+            (b"not gzip", {}, "invalid_compressed_payload"),
+            (gzip.compress(b"x" * 1024 * 1024), {}, "expanded_size_mismatch"),
+            (compressed, {"payload_sha256": "a" * 64}, "payload_digest_mismatch"),
+        ):
+            with self.subTest(code=code, size=len(wire)):
+                rejected = upload(wire, **overrides)
+                self.assertEqual(rejected.status_code, 400)
+                self.assertEqual(rejected.json()["code"], code)
+
+        first = upload(compressed)
+        self.assertEqual(first.status_code, 201, first.text)
+        self.assertFalse(first.json()["replayed"])
+        replay = self.client.post("/v1/segments", json=identity, headers=headers)
+        self.assertEqual(replay.status_code, 201, replay.text)
+        self.assertTrue(replay.json()["replayed"])
+        self.assertEqual(first.json()["receipt_id"], replay.json()["receipt_id"])
+        self.assertEqual(first.json()["payload_sha256"], identity["payload_sha256"])
+        self.assertEqual((self.object_root / first.json()["object_key"]).read_bytes(), payload)
 
     def test_machine_permissions_separate_ingestion_from_telemetry_reads(self) -> None:
         ingest_headers = {"authorization": f"Bearer {self.ingest_token}"}
