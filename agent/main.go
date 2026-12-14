@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -47,6 +48,7 @@ type config struct {
 	AttemptID           string
 	ProducerID          string
 	DeletionGeneration  uint64
+	Compression         string
 	MaxSpoolBytes       int64
 	MinSpoolFreeBytes   int64
 	MaxAgentMemoryBytes int64
@@ -195,6 +197,12 @@ func saveState(spoolDir string, state agentState) error {
 }
 
 func newAgent(configuration config) (*agent, error) {
+	if configuration.Compression == "" {
+		configuration.Compression = "identity"
+	}
+	if configuration.Compression != "identity" && configuration.Compression != "gzip" {
+		return nil, errors.New("compression must be identity or gzip")
+	}
 	if configuration.ClusterID == "" || configuration.AttemptID == "" || configuration.ProducerID == "" {
 		return nil, errors.New("cluster, attempt, and producer identities are required")
 	}
@@ -288,6 +296,23 @@ func (a *agent) spoolPayload(streamID string, payload []byte, records int, curso
 		return err
 	}
 	digest := sha256.Sum256(payload)
+	wirePayload, compression := payload, "identity"
+	if a.config.Compression == "gzip" {
+		var compressed bytes.Buffer
+		writer, err := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
+		if err != nil {
+			return err
+		}
+		if _, err := writer.Write(payload); err != nil {
+			return err
+		}
+		if err := writer.Close(); err != nil {
+			return err
+		}
+		if compressed.Len() < len(payload) {
+			wirePayload, compression = compressed.Bytes(), "gzip"
+		}
+	}
 	first := a.state.NextSequence[streamID]
 	last := first + uint64(records) - 1
 	upload := segmentUpload{
@@ -301,11 +326,11 @@ func (a *agent) spoolPayload(streamID string, payload []byte, records int, curso
 		LastSequence:       last,
 		RecordCount:        records,
 		DeletionGeneration: a.config.DeletionGeneration,
-		Compression:        "identity",
+		Compression:        compression,
 		ContentType:        "application/x-ndjson",
 		ExpandedSizeBytes:  len(payload),
 		PayloadSHA256:      hex.EncodeToString(digest[:]),
-		PayloadBase64:      base64.StdEncoding.EncodeToString(payload),
+		PayloadBase64:      base64.StdEncoding.EncodeToString(wirePayload),
 		NodeBudget:         nodeBudget,
 	}
 	encoded, err := json.Marshal(upload)
@@ -666,6 +691,7 @@ func main() {
 	flag.StringVar(&configuration.AttemptID, "attempt-id", "", "reconciled scheduler-attempt identity")
 	flag.StringVar(&configuration.ProducerID, "producer-id", "", "registered node-agent identity")
 	flag.Uint64Var(&configuration.DeletionGeneration, "deletion-generation", 0, "current attempt deletion generation")
+	flag.StringVar(&configuration.Compression, "compression", "identity", "telemetry encoding: identity or gzip when smaller")
 	flag.Int64Var(&configuration.MaxSpoolBytes, "max-spool-bytes", defaultSpoolMax, "maximum pending spool bytes")
 	flag.Int64Var(&configuration.MinSpoolFreeBytes, "min-spool-free-bytes", 0, "minimum filesystem free bytes required before sealing a segment")
 	flag.Int64Var(&configuration.MaxAgentMemoryBytes, "max-agent-memory-bytes", 0, "maximum Go runtime memory bytes allowed before sealing a segment; 0 disables the check")

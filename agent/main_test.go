@@ -1,9 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +18,68 @@ import (
 	"testing"
 	"time"
 )
+
+func TestGzipSpoolSurvivesRestartAndDrainsAcrossModes(t *testing.T) {
+	root := t.TempDir()
+	token := filepath.Join(root, "token")
+	if err := os.WriteFile(token, []byte(strings.Repeat("x", 32)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	received := make(chan segmentUpload, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var upload segmentUpload
+		if err := json.NewDecoder(r.Body).Decode(&upload); err != nil {
+			http.Error(w, "invalid envelope", http.StatusBadRequest)
+			return
+		}
+		received <- upload
+		fmt.Fprintf(w, `{"receipt_id":"receipt-%d","status":"DURABLE","payload_sha256":%q}`,
+			upload.FirstSequence, upload.PayloadSHA256)
+	}))
+	defer server.Close()
+	cfg := config{SpoolDir: root, TokenFile: token, APIURL: server.URL, ClusterID: "cluster",
+		AttemptID: "attempt", ProducerID: "agent", MaxSpoolBytes: defaultSpoolMax, Compression: "gzip"}
+	a, err := newAgent(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tiny := []byte("{}\n")
+	large := []byte(strings.Repeat("{\"rank\":0}\n", 100))
+	for i, payload := range [][]byte{tiny, large} {
+		if err := a.spoolPayload("mpi-events", payload, 1+99*i,
+			&captureAdvance{File: "rank-0-events.jsonl", Next: fileCursor{Offset: int64(len(payload))}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg.Compression = "identity"
+	restarted, err := newAgent(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.drain(); err != nil {
+		t.Fatal(err)
+	}
+	close(received)
+	first, second := <-received, <-received
+	if first.Compression != "identity" || second.Compression != "gzip" ||
+		second.FirstSequence != 1 || second.LastSequence != 100 || second.RecordCount != 100 {
+		t.Fatal("queued uploads changed encoding or sequence across restart")
+	}
+	wire, err := base64.StdEncoding.DecodeString(second.PayloadBase64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := gzip.NewReader(bytes.NewReader(wire))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	plain, err := io.ReadAll(reader)
+	if err != nil || !bytes.Equal(plain, large) || len(wire) >= len(plain) ||
+		second.ExpandedSizeBytes != len(large) || second.PayloadSHA256 != fmt.Sprintf("%x", sha256.Sum256(large)) {
+		t.Fatal("gzip upload did not preserve expanded content, size, and checksum")
+	}
+}
 
 func TestFullSpoolRecoversAfterBackpressure(t *testing.T) {
 	root := t.TempDir()

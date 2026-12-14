@@ -94,8 +94,10 @@ go run ./agent \
 
 The agent retains sealed segments until the API returns a `DURABLE` receipt and writes receipts
 before reclaiming pending files. It rejects token symlinks, bounds summaries and individual
-segments, and refuses new segments once the configured pending-spool byte budget is exhausted. Its
-current transport is identity-compressed NDJSON over HTTPS; Protobuf/Zstandard, node-local
+segments, and refuses new segments once the configured pending-spool byte budget is exhausted.
+The default transport is uncompressed NDJSON over HTTPS. After upgrading the API, use
+`--compression gzip` to compress segments when it saves space. Existing queued segments
+keep their original encoding. Protobuf/Zstandard, node-local
 IPC/shared memory, service-manager packaging, mTLS enrollment, multi-segment large-file draining,
 reserved emergency summary capacity, and adaptive sampling remain open implementation work.
 
