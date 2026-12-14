@@ -12,6 +12,18 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 Identifier = str
 
 
+class NodeBudgetSnapshot(BaseModel):
+    """Agent-reported collection measurements, separate from server policy."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    agent_memory_bytes: int = Field(ge=0, le=2**63 - 1)
+    max_agent_memory_bytes: int = Field(ge=0, le=2**63 - 1)
+    spool_free_bytes: int = Field(ge=0, le=2**63 - 1)
+    min_spool_free_bytes: int = Field(ge=0, le=2**63 - 1)
+    max_spool_bytes: int = Field(gt=0, le=2**63 - 1)
+
+
 class SegmentUpload(BaseModel):
     """One immutable transport segment.
 
@@ -47,6 +59,7 @@ class SegmentUpload(BaseModel):
     expanded_size_bytes: int = Field(ge=1, le=8 * 1024 * 1024)
     payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     payload_base64: str = Field(min_length=4, max_length=12 * 1024 * 1024)
+    node_budget: Optional[NodeBudgetSnapshot] = None
 
     @model_validator(mode="after")
     def validate_range(self) -> "SegmentUpload":

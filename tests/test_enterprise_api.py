@@ -385,7 +385,16 @@ class EnterpriseApiTests(unittest.TestCase):
                 self.assertEqual(rejected.status_code, 400)
                 self.assertEqual(rejected.json()["code"], code)
 
-        first = upload(compressed)
+        node_budget = {
+            "agent_memory_bytes": 1048576,
+            "max_agent_memory_bytes": 0,
+            "spool_free_bytes": 10485760,
+            "min_spool_free_bytes": 0,
+            "max_spool_bytes": 1073741824,
+        }
+        malformed = upload(compressed, node_budget={**node_budget, "max_spool_bytes": -1})
+        self.assertEqual(malformed.status_code, 422)
+        first = upload(compressed, node_budget=node_budget)
         self.assertEqual(first.status_code, 201, first.text)
         self.assertFalse(first.json()["replayed"])
         replay = self.client.post("/v1/segments", json=identity, headers=headers)
