@@ -390,6 +390,50 @@ func TestSpoolAndSummaryBudgets(t *testing.T) {
 	}
 }
 
+func TestSummaryReserveProtectsCaptureCursorAndTotalQuota(t *testing.T) {
+	root := t.TempDir()
+	cfg := config{CaptureDir: root, SpoolDir: filepath.Join(root, "spool"),
+		ClusterID: "cluster", AttemptID: "attempt", ProducerID: "agent",
+		MaxSpoolBytes: 1800, SummaryReserveBytes: 1000}
+	a, err := newAgent(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("{\"rank\":0}\n")
+	if err := a.spoolPayload("mpi-events", payload, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	const eventFile = "rank-00000-events.jsonl"
+	const summaryFile = "rank-00000-summary.json"
+	for name, contents := range map[string][]byte{
+		eventFile: payload, summaryFile: []byte(`{"schema_version":2,"complete":true}`),
+	} {
+		if err := os.WriteFile(filepath.Join(root, name), contents, 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.collect(); !errors.Is(err, errCollectionPressure) {
+		t.Fatalf("expected event quota pressure, got %v", err)
+	}
+	if a.state.NextSequence["rank-summary"] != 1 || a.state.Files[summaryFile].Digest == "" ||
+		a.state.Files[eventFile].Offset != 0 || a.state.NextSequence["mpi-events"] != 1 {
+		t.Fatalf("summary was skipped or a rejected event advanced: %+v", a.state)
+	}
+	used, err := directoryBytes(filepath.Join(cfg.SpoolDir, "pending"), 1<<20)
+	if err != nil || used <= cfg.MaxSpoolBytes-cfg.SummaryReserveBytes || used > cfg.MaxSpoolBytes {
+		t.Fatalf("summary did not use reserved space: bytes=%d err=%v", used, err)
+	}
+	if err := a.spoolPayload("rank-summary", []byte(strings.Repeat("x", 2000)), 1, nil); !errors.Is(err, errCollectionPressure) {
+		t.Fatalf("summary exceeded total quota: %v", err)
+	}
+	for _, invalid := range []int64{-1, cfg.MaxSpoolBytes} {
+		cfg.SummaryReserveBytes = invalid
+		if _, err := newAgent(cfg); err == nil {
+			t.Fatalf("accepted invalid reserve %d", invalid)
+		}
+	}
+}
+
 func TestNodeAdmissionBudgets(t *testing.T) {
 	root := t.TempDir()
 	spool := filepath.Join(root, "spool")

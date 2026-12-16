@@ -50,6 +50,7 @@ type config struct {
 	DeletionGeneration  uint64
 	Compression         string
 	MaxSpoolBytes       int64
+	SummaryReserveBytes int64
 	MinSpoolFreeBytes   int64
 	MaxAgentMemoryBytes int64
 	Interval            time.Duration
@@ -209,6 +210,9 @@ func newAgent(configuration config) (*agent, error) {
 	if configuration.MaxSpoolBytes <= 0 {
 		return nil, errors.New("max spool bytes must be positive")
 	}
+	if configuration.SummaryReserveBytes < 0 || configuration.SummaryReserveBytes >= configuration.MaxSpoolBytes {
+		return nil, errors.New("summary reserve bytes must be nonnegative and smaller than max spool bytes")
+	}
 	if configuration.MinSpoolFreeBytes < 0 {
 		return nil, errors.New("minimum spool free bytes cannot be negative")
 	}
@@ -343,12 +347,16 @@ func (a *agent) spoolPayload(streamID string, payload []byte, records int, curso
 			return errors.New("existing spool range has different content")
 		}
 	} else if errors.Is(err, os.ErrNotExist) {
-		used, err := directoryBytes(filepath.Join(a.config.SpoolDir, "pending"), a.config.MaxSpoolBytes)
+		limit := a.config.MaxSpoolBytes
+		if streamID != "rank-summary" {
+			limit -= a.config.SummaryReserveBytes
+		}
+		used, err := directoryBytes(filepath.Join(a.config.SpoolDir, "pending"), limit)
 		if err != nil {
 			return err
 		}
-		if int64(len(encoded)) > a.config.MaxSpoolBytes-used {
-			return fmt.Errorf("%w: spool quota exceeded: used=%d limit=%d", errCollectionPressure, used, a.config.MaxSpoolBytes)
+		if int64(len(encoded)) > limit-used {
+			return fmt.Errorf("%w: spool quota exceeded: stream=%s used=%d limit=%d", errCollectionPressure, streamID, used, limit)
 		}
 	} else {
 		return err
@@ -457,7 +465,14 @@ func (a *agent) collect() error {
 	if err != nil {
 		return err
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	if a.config.SummaryReserveBytes > 0 {
+		// ReadDir already sorts names. Keep that order within each class so
+		// existing capture cursors remain deterministic.
+		sort.SliceStable(entries, func(i, j int) bool {
+			return strings.HasSuffix(entries[i].Name(), "-summary.json") &&
+				!strings.HasSuffix(entries[j].Name(), "-summary.json")
+		})
+	}
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -693,6 +708,7 @@ func main() {
 	flag.Uint64Var(&configuration.DeletionGeneration, "deletion-generation", 0, "current attempt deletion generation")
 	flag.StringVar(&configuration.Compression, "compression", "identity", "telemetry encoding: identity or gzip when smaller")
 	flag.Int64Var(&configuration.MaxSpoolBytes, "max-spool-bytes", defaultSpoolMax, "maximum pending spool bytes")
+	flag.Int64Var(&configuration.SummaryReserveBytes, "summary-reserve-bytes", 0, "pending spool bytes reserved for rank summaries")
 	flag.Int64Var(&configuration.MinSpoolFreeBytes, "min-spool-free-bytes", 0, "minimum filesystem free bytes required before sealing a segment")
 	flag.Int64Var(&configuration.MaxAgentMemoryBytes, "max-agent-memory-bytes", 0, "maximum Go runtime memory bytes allowed before sealing a segment; 0 disables the check")
 	flag.DurationVar(&configuration.Interval, "interval", time.Second, "collection and replay interval")
