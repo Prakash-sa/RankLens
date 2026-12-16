@@ -116,6 +116,19 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: go test ./...
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install enterprise API for agent integration
+        working-directory: .
+        run: python -m pip install '.[enterprise]'
+      - name: Verify replay after a lost acknowledgement
+        working-directory: .
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          (cd agent && go build -o "$RUNNER_TEMP/ranklens-agent" .)
+          python tests/agent_api_integration.py "$RUNNER_TEMP/ranklens-agent"
 
   web:
     runs-on: ubuntu-24.04
