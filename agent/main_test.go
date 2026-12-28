@@ -186,6 +186,42 @@ func TestRetryAfterDelay(t *testing.T) {
 	}
 }
 
+func TestEventCollectionMakesProgressPastBlankWindow(t *testing.T) {
+	root := t.TempDir()
+	cfg := config{CaptureDir: root, SpoolDir: filepath.Join(root, "spool"),
+		ClusterID: "cluster", AttemptID: "attempt", ProducerID: "agent",
+		MaxSpoolBytes: defaultSpoolMax, Once: true}
+	a, err := newAgent(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "rank-00000-events.jsonl"
+	const record = "{\"rank\":0}\n"
+	blank := bytes.Repeat([]byte("\n"), maxSegmentBytes)
+	if err := os.WriteFile(filepath.Join(root, name), append(blank, record...), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.collect(); err != nil {
+		t.Fatal(err)
+	}
+	if a.state.NextSequence["mpi-events"] != 1 ||
+		a.state.Files[name].Offset != int64(maxSegmentBytes+len(record)) {
+		t.Fatal("blank window pinned the cursor or consumed sequence numbers")
+	}
+}
+
+func TestEventValidationRejectsOverlongPartialAndNonObject(t *testing.T) {
+	for _, input := range [][]byte{bytes.Repeat([]byte("x"), maxRecordBytes+1), []byte("null\n")} {
+		if _, _, err := completeNDJSON(input); err == nil {
+			t.Fatal("invalid event accepted")
+		}
+	}
+	if payload, count, err := completeNDJSON([]byte("{}\n{")); err != nil ||
+		string(payload) != "{}\n" || count != 1 {
+		t.Fatalf("valid prefix not retained: %q, %d, %v", payload, count, err)
+	}
+}
+
 func TestCollectSpoolAndDurableDrain(t *testing.T) {
 	root := t.TempDir()
 	capture := filepath.Join(root, "capture")

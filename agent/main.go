@@ -439,25 +439,81 @@ func compactSummary(path string, content []byte) ([]byte, error) {
 
 func completeNDJSON(content []byte) ([]byte, int, error) {
 	lastNewline := bytes.LastIndexByte(content, '\n')
+	if len(content)-lastNewline-1 > maxRecordBytes {
+		return nil, 0, errors.New("unterminated event record exceeds 1 MiB")
+	}
 	if lastNewline < 0 {
 		return nil, 0, nil
 	}
 	complete := content[:lastNewline+1]
 	count := 0
-	for _, line := range bytes.Split(complete, []byte{'\n'}) {
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
-		}
+	for remaining := complete; len(remaining) > 0; {
+		var line []byte
+		line, remaining, _ = bytes.Cut(remaining, []byte{'\n'})
 		if len(line) > maxRecordBytes {
 			return nil, 0, errors.New("event record exceeds 1 MiB")
 		}
-		var value map[string]any
-		if err := json.Unmarshal(line, &value); err != nil {
-			return nil, 0, fmt.Errorf("invalid event JSON: %w", err)
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		if line[0] != '{' || !json.Valid(line) {
+			return nil, 0, errors.New("event record must be a JSON object")
 		}
 		count++
 	}
 	return complete, count, nil
+}
+
+func (a *agent) collectEvents(path string, cursor fileCursor) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	name := filepath.Base(path)
+	end := info.Size()
+	if end < cursor.Offset {
+		return fmt.Errorf("capture file %s was truncated; refusing identity reuse", name)
+	}
+	for cursor.Offset < end {
+		remaining := end - cursor.Offset
+		window := min(int64(maxSegmentBytes), remaining)
+		content, err := io.ReadAll(io.NewSectionReader(file, cursor.Offset, window))
+		if err != nil {
+			return err
+		}
+		if int64(len(content)) != window {
+			return fmt.Errorf("capture file %s was truncated during collection", name)
+		}
+		payload, records, err := completeNDJSON(content)
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		if len(payload) == 0 {
+			// The producer has not yet finished the last record.
+			break
+		}
+		cursor.Offset += int64(len(payload))
+		if records == 0 {
+			// Blank lines do not use sequence numbers, but must not pin
+			// the cursor at the start of an otherwise empty window.
+			a.state.Files[name] = cursor
+			if err := saveState(a.config.SpoolDir, a.state); err != nil {
+				return err
+			}
+		} else if err := a.spoolPayload("mpi-events", payload, records, &captureAdvance{name, cursor}); err != nil {
+			return err
+		}
+		if !a.config.Once || window == remaining {
+			break
+		}
+	}
+	return nil
 }
 
 func (a *agent) collect() error {
@@ -500,37 +556,7 @@ func (a *agent) collect() error {
 				return err
 			}
 		case strings.HasSuffix(name, "-events.jsonl"):
-			file, err := os.Open(path)
-			if err != nil {
-				return err
-			}
-			info, statErr := file.Stat()
-			if statErr != nil {
-				file.Close()
-				return statErr
-			}
-			if info.Size() < cursor.Offset {
-				file.Close()
-				return fmt.Errorf("capture file %s was truncated; refusing identity reuse", name)
-			}
-			if _, err := file.Seek(cursor.Offset, io.SeekStart); err != nil {
-				file.Close()
-				return err
-			}
-			content, readErr := io.ReadAll(io.LimitReader(file, 8*1024*1024))
-			file.Close()
-			if readErr != nil {
-				return readErr
-			}
-			payload, records, err := completeNDJSON(content)
-			if err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-			if records == 0 {
-				continue
-			}
-			cursor.Offset += int64(len(payload))
-			if err := a.spoolPayload("mpi-events", payload, records, &captureAdvance{name, cursor}); err != nil {
+			if err := a.collectEvents(path, cursor); err != nil {
 				return err
 			}
 		}

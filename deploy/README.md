@@ -102,8 +102,13 @@ space. The filesystem still needs free space for the spool and its journal.
 The default transport is uncompressed NDJSON over HTTPS. After upgrading the API, use
 `--compression gzip` to compress segments when it saves space. Existing queued segments
 keep their original encoding. Protobuf/Zstandard, node-local
-IPC/shared memory, service-manager packaging, mTLS enrollment, multi-segment large-file draining,
+IPC/shared memory, service-manager packaging, mTLS enrollment,
 and adaptive sampling remain open implementation work.
+
+`--once` collects complete records up to the size observed when each event file is
+opened, splitting large files into bounded segments. A partial final record stays
+available for a later run. If the spool quota interrupts collection, the agent
+exits with an error and preserves its cursor for the next run.
 
 ## Restore deletion reconciliation
 

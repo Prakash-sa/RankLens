@@ -45,8 +45,10 @@ def serve(app):
 def verify_replay(binary: Path, root: Path) -> None:
     capture = root / "capture"
     capture.mkdir()
-    payload = b'{"rank":0,"operation":"barrier"}\n' * 1000
-    (capture / "rank-00000-events.jsonl").write_bytes(payload)
+    line = b'{"rank":0,"operation":"barrier","padding":"' + b"x" * 600 + b'"}\n'
+    record_count = 14_000
+    payload = line * record_count
+    (capture / "rank-00000-events.jsonl").write_bytes(payload + b'{"rank":')
     token = os.urandom(24).hex()
     token_path = root / "token"
     with os.fdopen(os.open(token_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
@@ -92,23 +94,38 @@ def verify_replay(binary: Path, root: Path) -> None:
             ]
             first = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
             assert first.returncode == 1 and acknowledgement_lost.is_set(), first.stderr
-            pending, = (spool / "pending").glob("*.segment.json")
-            envelope = json.loads(pending.read_text())
-            assert envelope["compression"] == "gzip"
+            pending = sorted((spool / "pending").glob("*.segment.json"))
+            first_batch, second_batch = [json.loads(path.read_text()) for path in pending]
+            assert first_batch["compression"] == second_batch["compression"] == "gzip"
+            assert first_batch["first_sequence"] == 0
+            assert first_batch["last_sequence"] + 1 == second_batch["first_sequence"]
+            assert second_batch["last_sequence"] == record_count - 1
             assert not list((spool / "receipts").glob("*.json"))
             with engine.connect() as connection:
                 receipt_id = connection.execute(select(SegmentManifest.receipt_id)).scalar_one()
             subprocess.run(cmd, check=True, timeout=20)
 
-        receipt_path, = (spool / "receipts").glob("*.json")
-        receipt = json.loads(receipt_path.read_text())
-        assert receipt["replayed"] and receipt["receipt_id"] == receipt_id
-        assert receipt["payload_sha256"] == hashlib.sha256(payload).hexdigest()
-        assert (settings.object_root / receipt["object_key"]).read_bytes() == payload
-        assert not pending.exists()
+        receipts = {
+            receipt["receipt_id"]: receipt
+            for path in (spool / "receipts").glob("*.json")
+            for receipt in [json.loads(path.read_text())]
+        }
+        assert len(receipts) == 2 and receipts[receipt_id]["replayed"]
+        assert not list((spool / "pending").glob("*.segment.json"))
         with engine.connect() as connection:
-            assert connection.execute(select(SegmentManifest.receipt_id)).scalar_one() == receipt_id
-            assert connection.execute(select(OutboxRecord.aggregate_id)).scalar_one() == receipt_id
+            manifests = connection.execute(
+                select(SegmentManifest.receipt_id, SegmentManifest.first_sequence)
+                .order_by(SegmentManifest.first_sequence)
+            ).all()
+            assert len(manifests) == 2 and manifests[0].receipt_id == receipt_id
+            assert set(connection.scalars(select(OutboxRecord.aggregate_id))) == set(receipts)
+        stored = []
+        for manifest in manifests:
+            receipt = receipts[manifest.receipt_id]
+            content = (settings.object_root / receipt["object_key"]).read_bytes()
+            assert receipt["payload_sha256"] == hashlib.sha256(content).hexdigest()
+            stored.append(content)
+        assert b"".join(stored) == payload
     finally:
         engine.dispose()
 
