@@ -355,7 +355,19 @@ func (a *agent) spoolPayload(streamID string, payload []byte, records int, curso
 		if err != nil {
 			return err
 		}
-		if int64(len(encoded)) > limit-used {
+		size := int64(len(encoded))
+		if size > limit-used && size <= limit && a.config.Once && a.config.APIURL != "" {
+			// Keep the current capture window and cursor. A successful drain
+			// can free capacity, even when the rest of the capture cannot fit.
+			if err := a.drain(); err != nil {
+				return fmt.Errorf("upload pending segments to free spool capacity: %w", err)
+			}
+			used, err = directoryBytes(filepath.Join(a.config.SpoolDir, "pending"), limit)
+			if err != nil {
+				return err
+			}
+		}
+		if size > limit-used {
 			return fmt.Errorf("%w: spool quota exceeded: stream=%s used=%d limit=%d", errCollectionPressure, streamID, used, limit)
 		}
 	} else {

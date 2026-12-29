@@ -42,7 +42,8 @@ def serve(app):
                 raise RuntimeError("test API did not shut down")
 
 
-def verify_replay(binary: Path, root: Path) -> None:
+def verify_replay(binary: Path, root: Path, quota: int | None = None) -> int:
+    root.mkdir()
     capture = root / "capture"
     capture.mkdir()
     line = b'{"rank":0,"operation":"barrier","padding":"' + b"x" * 600 + b'"}\n'
@@ -92,14 +93,30 @@ def verify_replay(binary: Path, root: Path) -> None:
                 "--token-file", str(token_path), "--cluster-id", "cluster", "--attempt-id", "attempt",
                 "--producer-id", "agent", "--compression", "gzip", "--once", "--api-url", url,
             ]
+            if quota is not None:
+                cmd.extend(["--max-spool-bytes", str(quota)])
             first = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
             assert first.returncode == 1 and acknowledgement_lost.is_set(), first.stderr
             pending = sorted((spool / "pending").glob("*.segment.json"))
-            first_batch, second_batch = [json.loads(path.read_text()) for path in pending]
-            assert first_batch["compression"] == second_batch["compression"] == "gzip"
+            batches = [json.loads(path.read_text()) for path in pending]
+            assert all(batch["compression"] == "gzip" for batch in batches)
+            first_batch = batches[0]
             assert first_batch["first_sequence"] == 0
-            assert first_batch["last_sequence"] + 1 == second_batch["first_sequence"]
-            assert second_batch["last_sequence"] == record_count - 1
+            if quota is None:
+                first_size, second_size = [path.stat().st_size for path in pending]
+                # Fit either envelope on its own, with headroom for metadata,
+                # while forcing a drain before both can be queued together.
+                quota_for_replay = max(first_size, second_size) + min(first_size, second_size) // 2
+                assert first_batch["last_sequence"] + 1 == batches[1]["first_sequence"]
+                assert batches[1]["last_sequence"] == record_count - 1
+            else:
+                quota_for_replay = quota
+                assert len(batches) == 1
+                assert "upload pending segments to free spool capacity" in first.stderr
+                state = json.loads((spool / "state.json").read_text())
+                assert state["files"]["rank-00000-events.jsonl"]["offset"] == (
+                    first_batch["last_sequence"] + 1
+                ) * len(line)
             assert not list((spool / "receipts").glob("*.json"))
             with engine.connect() as connection:
                 receipt_id = connection.execute(select(SegmentManifest.receipt_id)).scalar_one()
@@ -126,11 +143,15 @@ def verify_replay(binary: Path, root: Path) -> None:
             assert receipt["payload_sha256"] == hashlib.sha256(content).hexdigest()
             stored.append(content)
         assert b"".join(stored) == payload
+        return quota_for_replay
     finally:
         engine.dispose()
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="ranklens-agent-api-") as temporary:
-        verify_replay(Path(sys.argv[1]).resolve(), Path(temporary))
-    print("Agent replay recovered the original durable receipt after acknowledgement loss")
+        agent = Path(sys.argv[1]).resolve()
+        root = Path(temporary)
+        single_envelope_quota = verify_replay(agent, root / "default")
+        verify_replay(agent, root / "bounded", single_envelope_quota)
+    print("Agent recovered the durable receipt and finished collection under spool pressure")
