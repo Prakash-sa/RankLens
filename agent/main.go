@@ -63,28 +63,33 @@ type fileCursor struct {
 }
 
 type agentState struct {
+	Identity       *spoolIdentity        `json:"identity,omitempty"`
 	TransportEpoch string                `json:"transport_epoch"`
 	NextSequence   map[string]uint64     `json:"next_sequence_by_stream"`
 	Files          map[string]fileCursor `json:"files"`
 }
 
+type spoolIdentity struct {
+	ClusterID          string `json:"cluster_id"`
+	AttemptID          string `json:"attempt_id"`
+	ProducerID         string `json:"producer_id"`
+	DeletionGeneration uint64 `json:"deletion_generation"`
+}
+
 type segmentUpload struct {
-	EnvelopeMajor      int                `json:"envelope_major"`
-	ClusterID          string             `json:"cluster_id"`
-	AttemptID          string             `json:"attempt_id"`
-	ProducerID         string             `json:"producer_id"`
-	TransportEpoch     string             `json:"transport_epoch"`
-	StreamID           string             `json:"stream_id"`
-	FirstSequence      uint64             `json:"first_sequence"`
-	LastSequence       uint64             `json:"last_sequence"`
-	RecordCount        int                `json:"record_count"`
-	DeletionGeneration uint64             `json:"deletion_generation"`
-	Compression        string             `json:"compression"`
-	ContentType        string             `json:"content_type"`
-	ExpandedSizeBytes  int                `json:"expanded_size_bytes"`
-	PayloadSHA256      string             `json:"payload_sha256"`
-	PayloadBase64      string             `json:"payload_base64"`
-	NodeBudget         nodeBudgetSnapshot `json:"node_budget"`
+	spoolIdentity
+	EnvelopeMajor     int                `json:"envelope_major"`
+	TransportEpoch    string             `json:"transport_epoch"`
+	StreamID          string             `json:"stream_id"`
+	FirstSequence     uint64             `json:"first_sequence"`
+	LastSequence      uint64             `json:"last_sequence"`
+	RecordCount       int                `json:"record_count"`
+	Compression       string             `json:"compression"`
+	ContentType       string             `json:"content_type"`
+	ExpandedSizeBytes int                `json:"expanded_size_bytes"`
+	PayloadSHA256     string             `json:"payload_sha256"`
+	PayloadBase64     string             `json:"payload_base64"`
+	NodeBudget        nodeBudgetSnapshot `json:"node_budget"`
 }
 
 type nodeBudgetSnapshot struct {
@@ -157,7 +162,7 @@ func syncDirectory(path string) error {
 	return directory.Sync()
 }
 
-func loadOrCreateState(spoolDir string) (agentState, error) {
+func loadOrCreateState(spoolDir string, identity spoolIdentity) (agentState, error) {
 	path := filepath.Join(spoolDir, "state.json")
 	content, err := os.ReadFile(path)
 	if err == nil {
@@ -167,6 +172,9 @@ func loadOrCreateState(spoolDir string) (agentState, error) {
 		}
 		if state.TransportEpoch == "" || state.Files == nil || state.NextSequence == nil {
 			return agentState{}, errors.New("state is missing required identity")
+		}
+		if state.Identity != nil && *state.Identity != identity {
+			return agentState{}, errors.New("spool identity does not match cluster, attempt, producer, or deletion generation; use the spool directory for this identity")
 		}
 		return state, nil
 	}
@@ -178,6 +186,7 @@ func loadOrCreateState(spoolDir string) (agentState, error) {
 		return agentState{}, err
 	}
 	state := agentState{
+		Identity:       &identity,
 		TransportEpoch: epoch,
 		NextSequence:   map[string]uint64{},
 		Files:          map[string]fileCursor{},
@@ -219,7 +228,11 @@ func newAgent(configuration config) (*agent, error) {
 	if configuration.MaxAgentMemoryBytes < 0 {
 		return nil, errors.New("max agent memory bytes cannot be negative")
 	}
-	state, err := loadOrCreateState(configuration.SpoolDir)
+	identity := spoolIdentity{
+		ClusterID: configuration.ClusterID, AttemptID: configuration.AttemptID,
+		ProducerID: configuration.ProducerID, DeletionGeneration: configuration.DeletionGeneration,
+	}
+	state, err := loadOrCreateState(configuration.SpoolDir, identity)
 	if err != nil {
 		return nil, err
 	}
@@ -228,8 +241,20 @@ func newAgent(configuration config) (*agent, error) {
 		state:  state,
 		client: &http.Client{Timeout: 30 * time.Second},
 	}
+	legacy := state.Identity == nil
+	if legacy {
+		if err := instance.verifyLegacySpoolIdentity(identity); err != nil {
+			return nil, err
+		}
+		instance.state.Identity = &identity
+	}
 	if err := instance.recoverSpoolWrite(); err != nil {
 		return nil, fmt.Errorf("recover spool write: %w", err)
+	}
+	if legacy {
+		if err := saveState(configuration.SpoolDir, instance.state); err != nil {
+			return nil, fmt.Errorf("bind legacy spool identity: %w", err)
+		}
 	}
 	return instance, nil
 }
@@ -320,22 +345,19 @@ func (a *agent) spoolPayload(streamID string, payload []byte, records int, curso
 	first := a.state.NextSequence[streamID]
 	last := first + uint64(records) - 1
 	upload := segmentUpload{
-		EnvelopeMajor:      2,
-		ClusterID:          a.config.ClusterID,
-		AttemptID:          a.config.AttemptID,
-		ProducerID:         a.config.ProducerID,
-		TransportEpoch:     a.state.TransportEpoch,
-		StreamID:           streamID,
-		FirstSequence:      first,
-		LastSequence:       last,
-		RecordCount:        records,
-		DeletionGeneration: a.config.DeletionGeneration,
-		Compression:        compression,
-		ContentType:        "application/x-ndjson",
-		ExpandedSizeBytes:  len(payload),
-		PayloadSHA256:      hex.EncodeToString(digest[:]),
-		PayloadBase64:      base64.StdEncoding.EncodeToString(wirePayload),
-		NodeBudget:         nodeBudget,
+		spoolIdentity:     *a.state.Identity,
+		EnvelopeMajor:     2,
+		TransportEpoch:    a.state.TransportEpoch,
+		StreamID:          streamID,
+		FirstSequence:     first,
+		LastSequence:      last,
+		RecordCount:       records,
+		Compression:       compression,
+		ContentType:       "application/x-ndjson",
+		ExpandedSizeBytes: len(payload),
+		PayloadSHA256:     hex.EncodeToString(digest[:]),
+		PayloadBase64:     base64.StdEncoding.EncodeToString(wirePayload),
+		NodeBudget:        nodeBudget,
 	}
 	encoded, err := json.Marshal(upload)
 	if err != nil {
@@ -672,21 +694,18 @@ func (a *agent) drain() error {
 	if err != nil {
 		return err
 	}
-	entries, err := filepath.Glob(filepath.Join(a.config.SpoolDir, "pending", "*.segment.json"))
+	entries, err := a.pendingSegments()
 	if err != nil {
 		return err
 	}
-	sort.Strings(entries)
 	for _, path := range entries {
 		content, err := readBoundedFile(path, maxEnvelopeBytes)
 		if err != nil {
 			return err
 		}
-		var expected struct {
-			PayloadSHA256 string `json:"payload_sha256"`
-		}
-		if err := json.Unmarshal(content, &expected); err != nil {
-			return fmt.Errorf("decode pending segment: %w", err)
+		expected, err := decodePendingHeader(content, *a.state.Identity, a.state.TransportEpoch)
+		if err != nil {
+			return err
 		}
 		digest, err := hex.DecodeString(expected.PayloadSHA256)
 		if err != nil || len(digest) != sha256.Size {

@@ -84,7 +84,7 @@ def verify_replay(binary: Path, root: Path, quota: int | None = None) -> int:
         else:
             await app(scope, receive, send)
 
-    spool = root / "spool"
+    spool = root / "spool[1]"
     engine = build_engine(settings.database_url)
     try:
         with serve(interrupt_acknowledgement) as url:
@@ -97,6 +97,13 @@ def verify_replay(binary: Path, root: Path, quota: int | None = None) -> int:
                 cmd.extend(["--max-spool-bytes", str(quota)])
             first = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
             assert first.returncode == 1 and acknowledgement_lost.is_set(), first.stderr
+            state_path = spool / "state.json"
+            original_state = state_path.read_bytes()
+            rejected = subprocess.run(
+                [*cmd, "--attempt-id", "other"], capture_output=True, text=True, timeout=20,
+            )
+            assert rejected.returncode == 1 and "spool identity" in rejected.stderr
+            assert state_path.read_bytes() == original_state
             pending = sorted((spool / "pending").glob("*.segment.json"))
             batches = [json.loads(path.read_text()) for path in pending]
             assert all(batch["compression"] == "gzip" for batch in batches)
@@ -113,7 +120,7 @@ def verify_replay(binary: Path, root: Path, quota: int | None = None) -> int:
                 quota_for_replay = quota
                 assert len(batches) == 1
                 assert "upload pending segments to free spool capacity" in first.stderr
-                state = json.loads((spool / "state.json").read_text())
+                state = json.loads(original_state)
                 assert state["files"]["rank-00000-events.jsonl"]["offset"] == (
                     first_batch["last_sequence"] + 1
                 ) * len(line)

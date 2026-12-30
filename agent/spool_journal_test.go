@@ -6,8 +6,79 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestSpoolIdentityBindingAndLegacyUpgrade(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "bound"
+		if legacy {
+			name = "legacy"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			cfg := config{CaptureDir: root, SpoolDir: filepath.Join(root, "spool[1]"),
+				ClusterID: "cluster", AttemptID: "attempt", ProducerID: "agent", DeletionGeneration: 4,
+				MaxSpoolBytes: defaultSpoolMax}
+			a, err := newAgent(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const event = "rank-00000-events.jsonl"
+			const line = "{\"rank\":0}\n"
+			if err := os.WriteFile(filepath.Join(root, event), []byte(line), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.collect(); err != nil {
+				t.Fatal(err)
+			}
+			if legacy {
+				oldState := a.state
+				oldState.Identity = nil
+				if err := saveState(cfg.SpoolDir, oldState); err != nil {
+					t.Fatal(err)
+				}
+			}
+			statePath := filepath.Join(cfg.SpoolDir, "state.json")
+			before, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, change := range []func(*config){
+				func(c *config) { c.ClusterID = "other" },
+				func(c *config) { c.AttemptID = "other" },
+				func(c *config) { c.ProducerID = "other" },
+				func(c *config) { c.DeletionGeneration++ },
+			} {
+				wrong := cfg
+				change(&wrong)
+				if _, err := newAgent(wrong); err == nil || !strings.Contains(err.Error(), "spool identity") {
+					t.Fatalf("mismatched spool identity was not rejected: %v", err)
+				}
+			}
+			after, err := os.ReadFile(statePath)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("rejected restart changed spool state: %v", err)
+			}
+			restarted, err := newAgent(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if *restarted.state.Identity != *a.state.Identity || restarted.state.TransportEpoch != a.state.TransportEpoch ||
+				restarted.state.Files[event].Offset != int64(len(line)) || restarted.state.NextSequence["mpi-events"] != 1 {
+				t.Fatal("matching restart changed the identity, epoch, cursor or sequence")
+			}
+			if err := os.Remove(a.segmentPath(segmentUpload{StreamID: "mpi-events"})); err != nil {
+				t.Fatal(err)
+			}
+			cfg.AttemptID = "other"
+			if _, err := newAgent(cfg); err == nil || !strings.Contains(err.Error(), "spool identity") {
+				t.Fatalf("persisted identity was lost after drain: %v", err)
+			}
+		})
+	}
+}
 
 func TestSpoolLockPreventsConcurrentWriters(t *testing.T) {
 	root := t.TempDir()

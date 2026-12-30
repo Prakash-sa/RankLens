@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -48,6 +49,58 @@ func (a *agent) segmentPath(upload segmentUpload) string {
 	return filepath.Join(a.config.SpoolDir, "pending", name)
 }
 
+func (a *agent) verifyLegacySpoolIdentity(identity spoolIdentity) error {
+	entries, err := a.pendingSegments()
+	if err != nil {
+		return err
+	}
+	for _, path := range entries {
+		content, err := readBoundedFile(path, maxEnvelopeBytes)
+		if err != nil {
+			return err
+		}
+		if _, err := decodePendingHeader(content, identity, a.state.TransportEpoch); err != nil {
+			return fmt.Errorf("bind legacy spool: %w", err)
+		}
+	}
+	return nil
+}
+
+type pendingHeader struct {
+	spoolIdentity
+	TransportEpoch string `json:"transport_epoch"`
+	PayloadSHA256  string `json:"payload_sha256"`
+}
+
+func decodePendingHeader(content []byte, identity spoolIdentity, epoch string) (pendingHeader, error) {
+	var header pendingHeader
+	if err := json.Unmarshal(content, &header); err != nil {
+		return header, fmt.Errorf("decode pending segment: %w", err)
+	}
+	if header.spoolIdentity != identity || header.TransportEpoch != epoch {
+		return header, errors.New("pending segment does not match the configured spool identity or transport epoch")
+	}
+	return header, nil
+}
+
+func (a *agent) pendingSegments() ([]string, error) {
+	directory := filepath.Join(a.config.SpoolDir, "pending")
+	entries, err := os.ReadDir(directory)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".segment.json") {
+			paths = append(paths, filepath.Join(directory, entry.Name()))
+		}
+	}
+	return paths, nil
+}
+
 func (a *agent) recoverSpoolWrite() error {
 	content, err := readBoundedFile(a.spoolJournalPath(), maxEnvelopeBytes+maxRecordBytes)
 	if errors.Is(err, os.ErrNotExist) {
@@ -72,8 +125,7 @@ func (a *agent) recoverSpoolWrite() error {
 
 func (a *agent) finishSpoolWrite(entry spoolWrite, upload segmentUpload) error {
 	if upload.TransportEpoch != a.state.TransportEpoch ||
-		upload.ClusterID != a.config.ClusterID || upload.AttemptID != a.config.AttemptID ||
-		upload.ProducerID != a.config.ProducerID || upload.DeletionGeneration != a.config.DeletionGeneration ||
+		upload.spoolIdentity != *a.state.Identity ||
 		upload.StreamID == "" || upload.LastSequence < upload.FirstSequence ||
 		upload.LastSequence == ^uint64(0) || entry.Advance.File == "" {
 		return errors.New("journaled spool write does not match agent identity or range")
