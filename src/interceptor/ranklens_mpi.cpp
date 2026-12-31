@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <cstdint>
 #include <cstdlib>
@@ -307,15 +308,18 @@ class Recorder {
     if (disabled_) return;
     try {
       drain_events();
-      write_snapshot(finalize_return_code == MPI_SUCCESS,
-                     finalize_return_code == MPI_SUCCESS ? "finalized" : "finalize_failed",
-                     finalize_return_code);
-      if (event_stream_) {
-        event_stream_.flush();
+      if (event_stream_.is_open()) {
         event_stream_.close();
+        if (!event_stream_) writer_failed_.store(true, std::memory_order_release);
+      }
+      if (write_snapshot(finalize_return_code == MPI_SUCCESS,
+                         finalize_return_code == MPI_SUCCESS ? "finalized" : "finalize_failed",
+                         finalize_return_code)) {
+        return;
       }
     } catch (...) {
     }
+    std::fprintf(stderr, "RankLens: could not publish final summary for MPI rank %d\n", rank_);
   }
 
  private:
@@ -392,11 +396,13 @@ class Recorder {
 
   // The writer thread owns filesystem I/O. Atomic rename avoids publishing partial JSON;
   // it is not an fsync durability guarantee.
-  void write_snapshot(bool complete, const char* capture_state, int finalize_return_code) {
+  bool write_snapshot(bool complete, const char* capture_state, int finalize_return_code) {
     const auto state = capture_snapshot();
     const std::uint64_t runtime_ns = elapsed_ns(started_at_, Clock::now());
-    std::ofstream summary(rank_path("summary.json.tmp"), std::ios::out | std::ios::trunc);
-    if (!summary) return;
+    const auto destination = rank_path("summary.json");
+    const auto temporary = rank_path("summary.json.tmp");
+    std::ofstream summary(temporary, std::ios::out | std::ios::trunc);
+    if (!summary) return false;
 
     summary << "{\n"
             << "  \"schema_version\": 2,\n"
@@ -480,10 +486,13 @@ class Recorder {
     }
     summary << "  }\n}\n";
     summary.close();
+    std::error_code error;
     if (summary) {
-      std::error_code error;
-      std::filesystem::rename(rank_path("summary.json.tmp"), rank_path("summary.json"), error);
+      std::filesystem::rename(temporary, destination, error);
+      if (!error) return true;
     }
+    std::filesystem::remove(temporary, error);
+    return false;
   }
 
   std::filesystem::path rank_path(const char* suffix) const {
