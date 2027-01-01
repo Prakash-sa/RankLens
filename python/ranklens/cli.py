@@ -173,7 +173,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 try:
                     print()
                     _analyze_command(arguments.output, 1.20, arguments.output / "report.html", arguments.output / "analysis.json")
-                except TelemetryError as exc:
+                except (TelemetryError, OSError, UnicodeError) as exc:
                     print(f"ranklens: run completed but telemetry analysis was unavailable: {exc}", file=sys.stderr)
             return return_code
         if arguments.subcommand == "compare":

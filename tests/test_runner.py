@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import errno
+import io
 import json
 import platform
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -81,6 +84,7 @@ class RunnerTests(unittest.TestCase):
             output = Path(kwargs["env"]["RANKLENS_OUTPUT_DIR"])
             (output / "rank-00000-summary.json").write_text("{}")
             (output / "rank-00000-events.jsonl").write_text("")
+            (output / "rank-00001-summary.json").mkdir()
             return mock.Mock(returncode=0)
 
         with tempfile.TemporaryDirectory() as temporary, mock.patch(
@@ -94,6 +98,49 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(metadata["telemetry"]["rank_summaries"], 1)
             self.assertEqual(metadata["telemetry"]["event_streams"], 1)
             self.assertIsNone(metadata["telemetry"]["reason"])
+
+    def test_metadata_failure_cannot_prevent_launch_or_replace_exit_status(self) -> None:
+        for failing_phase in ("initial", "final"):
+            with self.subTest(phase=failing_phase), tempfile.TemporaryDirectory() as temporary:
+                output = Path(temporary) / "capture"
+                original_replace = Path.replace
+
+                def replace(path, destination):
+                    state = json.loads(path.read_text())["state"]
+                    phase = "initial" if state == "running" else "final"
+                    if phase == failing_phase:
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    return original_replace(path, destination)
+
+                stderr = io.StringIO()
+                with mock.patch.object(Path, "replace", replace), mock.patch(
+                    "ranklens.runner.subprocess.run", return_value=mock.Mock(returncode=17),
+                ) as launch, redirect_stderr(stderr):
+                    self.assertEqual(run(["solver"], Path("library.so"), output), 17)
+
+                launch.assert_called_once()
+                self.assertIn(f"could not publish {failing_phase} run metadata", stderr.getvalue())
+                state = json.loads((output / "run.json").read_text())
+                if failing_phase == "initial":
+                    self.assertEqual(state["return_code"], 17)
+                else:
+                    self.assertEqual(state["state"], "running")
+                    self.assertNotIn("return_code", state)
+                self.assertFalse((output / "run.json.tmp").exists())
+
+    def test_failed_inventory_records_unknown_telemetry_and_preserves_outcome(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "capture"
+            stderr = io.StringIO()
+            listing = mock.patch.object(Path, "iterdir", side_effect=[iter(()), PermissionError("denied")])
+            launch = mock.patch("ranklens.runner.subprocess.run", return_value=mock.Mock(returncode=0))
+            with listing, launch, redirect_stderr(stderr):
+                self.assertEqual(run(["solver"], Path("library.so"), output), 0)
+
+            metadata = json.loads((output / "run.json").read_text())
+            self.assertEqual(metadata["state"], "completed")
+            self.assertEqual(metadata["telemetry"], {"status": "unknown", "reason": "inventory_failed"})
+            self.assertIn("could not inventory run telemetry", stderr.getvalue())
 
 
 if __name__ == "__main__":

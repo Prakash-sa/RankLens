@@ -119,11 +119,23 @@ def run(command: Sequence[str], library: Path, output: Path, *, workload: str = 
                 "scheduler": {k: v for k, v in os.environ.items() if k in {
                     "SLURM_JOB_ID", "SLURM_JOB_NAME", "SLURM_NTASKS", "SLURM_JOB_NODELIST",
                     "SLURM_CPUS_PER_TASK", "FLUX_JOB_ID", "PCLUSTER_CLUSTER_NAME"}}}
-    def save_metadata():
+    def save_metadata(phase: str) -> None:
         temporary = output / "run.json.tmp"
-        temporary.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(output / "run.json")
-    save_metadata()
+        created = False
+        try:
+            with temporary.open("x", encoding="utf-8") as stream:
+                created = True
+                stream.write(json.dumps(metadata, indent=2) + "\n")
+            temporary.replace(output / "run.json")
+        except OSError as exc:
+            if created:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            print(f"ranklens: could not publish {phase} run metadata: {exc}", file=sys.stderr)
+
+    save_metadata("initial")
     launch_command = _forward_macos_openmpi_environment(command, environment)
     try:
         completed = subprocess.run(launch_command, env=environment, check=False, timeout=timeout)
@@ -135,15 +147,25 @@ def run(command: Sequence[str], library: Path, output: Path, *, workload: str = 
     except OSError as exc:
         metadata["error"] = str(exc)
         code = 127
-    summaries = list(output.glob("rank-*-summary.json"))
-    event_streams = list(output.glob("rank-*-events.jsonl"))
-    metadata["telemetry"] = {
-        "status": "observed" if summaries else "unavailable",
-        "rank_summaries": len(summaries),
-        "event_streams": len(event_streams),
-        "reason": None if summaries else "no_rank_summaries",
-    }
+    try:
+        summaries = event_streams = 0
+        for path in output.iterdir():
+            if not path.name.startswith("rank-"):
+                continue
+            if path.name.endswith("-summary.json") and path.is_file():
+                summaries += 1
+            elif path.name.endswith("-events.jsonl") and path.is_file():
+                event_streams += 1
+        metadata["telemetry"] = {
+            "status": "observed" if summaries else "unavailable",
+            "rank_summaries": summaries,
+            "event_streams": event_streams,
+            "reason": None if summaries else "no_rank_summaries",
+        }
+    except OSError as exc:
+        print(f"ranklens: could not inventory run telemetry: {exc}", file=sys.stderr)
+        metadata["telemetry"] = {"status": "unknown", "reason": "inventory_failed"}
     metadata.update(return_code=code, state="completed" if code == 0 else "failed",
                     finished_at=datetime.now(timezone.utc).isoformat())
-    save_metadata()
+    save_metadata("final")
     return code

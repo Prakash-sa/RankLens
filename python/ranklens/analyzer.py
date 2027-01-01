@@ -412,6 +412,8 @@ def analyze(directory: Path, straggler_threshold: float = 1.20) -> AnalysisResul
     if metadata.get("return_code", 0) != 0:
         warnings.append("launcher did not complete successfully; review run metadata")
         complete = False
+    elif metadata.get("state") == "running" and "return_code" not in metadata:
+        warnings.append("launcher outcome was not recorded; final run metadata is unavailable")
     run_ids = {s.context.get("run_id") for s in summaries if s.context.get("run_id")}
     if len(run_ids) > 1 or (run_ids and metadata.get("run_id") and metadata["run_id"] not in run_ids):
         raise TelemetryError("mixed run identities in capture")

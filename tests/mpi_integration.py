@@ -4,10 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import io
 import shutil
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
 from ranklens.analyzer import analyze
+from ranklens.cli import main as cli_main
 from ranklens.runner import run
 
 
@@ -37,6 +42,29 @@ def main() -> int:
         raise RuntimeError(f"missing intercepted operations: {sorted(missing)}")
     if result.operations["MPI_Send"].calls != 40:
         raise RuntimeError("unexpected MPI_Send call count")
+
+    failure_output = (arguments.output / "publication-failure").resolve()
+    original_replace = Path.replace
+
+    def fail_final_metadata(path, destination):
+        if destination == failure_output / "run.json" and destination.exists():
+            (failure_output / "report.html").mkdir()
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return original_replace(path, destination)
+
+    stderr = io.StringIO()
+    with patch.object(Path, "replace", fail_final_metadata), redirect_stderr(stderr):
+        code = cli_main([
+            "run", "--library", str(arguments.library), "--output", str(failure_output),
+            "--", *command,
+        ])
+    assert code == 0, stderr.getvalue()
+    assert "could not publish final run metadata" in stderr.getvalue()
+    assert "telemetry analysis was unavailable" in stderr.getvalue()
+    assert not (failure_output / "run.json.tmp").exists()
+    recovered = analyze(failure_output)
+    assert recovered.ranks_observed == 2 and recovered.complete
+    assert any("launcher outcome was not recorded" in warning for warning in recovered.warnings)
     return 0
 
 
