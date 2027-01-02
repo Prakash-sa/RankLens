@@ -28,10 +28,14 @@ class WorkflowTests(unittest.TestCase):
         write_demo(self.capture)
 
     def test_malformed_events_are_warnings(self):
-        with (self.capture / "rank-00000-events.jsonl").open("a") as stream:
-            stream.write('[]\nnull\n{broken\n{"operation":"MPI_Send","rank":-1,"peer":2,"payload_bytes":-8}\n')
+        path = self.capture / "rank-00000-events.jsonl"
+        original = path.read_bytes()
+        # Keep valid records on both sides of the damaged UTF-8 line.
+        first, rest = original.split(b"\n", 1)
+        path.write_bytes(first + b'\n{"bad":"\xff"}\n' + rest
+                         + b'[]\nnull\n{broken\n{"operation":"MPI_Send","rank":-1,"peer":2,"payload_bytes":-8}\n')
         result = analyze(self.capture)
-        self.assertEqual(len(result.warnings), 4)
+        self.assertEqual(len(result.warnings), 5)
         self.assertTrue(result.synthetic)
         self.assertEqual(sum(row["calls"] for row in result.timeline), 32)
         self.assertEqual(result.coverage["event_detail"], "partial")

@@ -42,6 +42,17 @@ def main() -> int:
         raise RuntimeError(f"missing intercepted operations: {sorted(missing)}")
     if result.operations["MPI_Send"].calls != 40:
         raise RuntimeError("unexpected MPI_Send call count")
+    assert result.coverage["event_detail"] == "observed", result.warnings
+
+    (arguments.output / "rank-00000-events.jsonl").unlink()
+    surviving_stream = arguments.output / "rank-00001-events.jsonl"
+    lines = surviving_stream.read_bytes().splitlines(keepends=True)
+    assert len(lines) > 1
+    surviving_stream.write_bytes(b"".join(lines[:-1]))
+    partial = analyze(arguments.output)
+    assert partial.complete and partial.operations == result.operations
+    assert partial.coverage["event_detail"] == "partial"
+    assert {"rank_event_stream_missing", "event_record_count_mismatch"} <= set(partial.coverage["reasons"])
 
     failure_output = (arguments.output / "publication-failure").resolve()
     original_replace = Path.replace

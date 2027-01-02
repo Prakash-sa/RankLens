@@ -135,87 +135,93 @@ def load_summaries(directory: Path) -> List[RankSummary]:
 def _load_communication_edges(
     directory: Path, total_bytes_sent: int, warnings: List[str], world_size: int,
     timeline: List[dict], runtime_max_ns: int,
-) -> List[CommunicationEdge]:
+) -> Tuple[List[CommunicationEdge], Dict[int, int], bool]:
     edges: Dict[Tuple[int, int], List[int]] = defaultdict(lambda: [0, 0])
+    records_by_rank: Dict[int, int] = {}
+    rejected = False
+
+    def reject(message: str) -> None:
+        nonlocal rejected
+        rejected = True
+        if len(warnings) < 100:
+            warnings.append(message)
+
     for path in sorted(directory.glob("rank-*-events.jsonl")):
         try:
             expected_rank = int(path.name.split("-", 2)[1])
         except (IndexError, ValueError):
-            warnings.append(f"ignored event file with invalid rank name: {path.name}")
+            reject(f"ignored event file with invalid rank name: {path.name}")
+            continue
+        if not 0 <= expected_rank < world_size or expected_rank in records_by_rank:
+            reject(f"ignored event file with an out-of-range or duplicate rank: {path.name}")
             continue
         last_sequence = -1
         try:
-            stream = path.open("r", encoding="utf-8")
+            if not path.is_file():
+                reject(f"ignored non-regular event file: {path.name}")
+                continue
+            stream = path.open("rb")
         except OSError as exc:
-            warnings.append(f"could not read {path.name}: {exc}")
+            reject(f"could not read {path.name}: {exc}")
             continue
-        with stream:
-            for line_number, line in enumerate(stream, start=1):
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    if len(warnings) < 100:
-                        warnings.append(f"ignored malformed {path.name}:{line_number}: {exc.msg}")
-                    continue
-                if not isinstance(event, dict):
-                    if len(warnings) < 100:
-                        warnings.append(f"ignored non-object event in {path.name}:{line_number}")
-                    continue
-                schema_version = event.get("schema_version")
-                if type(schema_version) is not int or schema_version not in {1, 2}:
-                    if len(warnings) < 100:
-                        warnings.append(
-                            f"ignored unsupported event schema in {path.name}:{line_number}"
-                        )
-                    continue
-                if event.get("rank") != expected_rank:
-                    if len(warnings) < 100:
-                        warnings.append(f"ignored rank-mismatched event in {path.name}:{line_number}")
-                    continue
-                if schema_version == 2:
-                    sequence = event.get("sequence")
-                    if type(sequence) is not int or sequence < 0 or sequence <= last_sequence:
-                        if len(warnings) < 100:
-                            warnings.append(
-                                f"ignored invalid event sequence in {path.name}:{line_number}"
-                            )
+        records_by_rank[expected_rank] = 0
+        try:
+            with stream:
+                for line_number, line in enumerate(stream, start=1):
+                    try:
+                        event = json.loads(line.decode("utf-8"))
+                    except (ValueError, RecursionError) as exc:
+                        reject(f"ignored malformed {path.name}:{line_number}: {exc}")
                         continue
-                    last_sequence = sequence
-                    record_kind = event.get("record_kind")
-                    completion = str(event.get("operation", "")).endswith("_complete")
-                    expected_kind = "request_completion" if completion else "api_call"
-                    if record_kind != expected_kind:
-                        if len(warnings) < 100:
-                            warnings.append(
-                                f"ignored event with inconsistent record_kind in "
-                                f"{path.name}:{line_number}"
-                            )
+                    if not isinstance(event, dict):
+                        reject(f"ignored non-object event in {path.name}:{line_number}")
                         continue
-                if event.get("error_code", 0) != 0:
-                    continue
-                timestamp, duration = event.get("timestamp_ns"), event.get("duration_ns")
-                if all(type(v) is int and v >= 0 for v in (timestamp, duration)):
-                    bucket = min(49, timestamp * 50 // max(runtime_max_ns, 1))
-                    timeline[bucket]["calls"] += 1
-                    timeline[bucket]["duration_ns"] += duration
-                if event.get("operation") not in {"MPI_Send", "MPI_Isend"}:
-                    continue
-                source = event.get("rank")
-                destination = event.get("peer")
-                payload_bytes = event.get("payload_bytes")
-                if not all(
-                    isinstance(value, int) and not isinstance(value, bool)
-                    for value in (source, destination, payload_bytes)
-                ) or not (0 <= source < world_size and 0 <= destination < world_size and payload_bytes >= 0):
-                    if len(warnings) < 100:
-                        warnings.append(f"ignored invalid send event in {path.name}:{line_number}")
-                    continue
-                edge = edges[(source, destination)]
-                edge[0] += payload_bytes
-                edge[1] += 1
+                    schema_version = event.get("schema_version")
+                    if type(schema_version) is not int or schema_version not in {1, 2}:
+                        reject(f"ignored unsupported event schema in {path.name}:{line_number}")
+                        continue
+                    if type(event.get("rank")) is not int or event["rank"] != expected_rank:
+                        reject(f"ignored rank-mismatched event in {path.name}:{line_number}")
+                        continue
+                    if schema_version == 2:
+                        sequence = event.get("sequence")
+                        if type(sequence) is not int or sequence < 0 or sequence <= last_sequence:
+                            reject(f"ignored invalid event sequence in {path.name}:{line_number}")
+                            continue
+                        record_kind = event.get("record_kind")
+                        completion = str(event.get("operation", "")).endswith("_complete")
+                        expected_kind = "request_completion" if completion else "api_call"
+                        if record_kind != expected_kind:
+                            reject(f"ignored event with inconsistent record_kind in {path.name}:{line_number}")
+                            continue
+                        last_sequence = sequence
+                    records_by_rank[expected_rank] += 1
+                    if event.get("error_code", 0) != 0:
+                        continue
+                    timestamp, duration = event.get("timestamp_ns"), event.get("duration_ns")
+                    if all(type(v) is int and v >= 0 for v in (timestamp, duration)):
+                        bucket = min(49, timestamp * 50 // max(runtime_max_ns, 1))
+                        timeline[bucket]["calls"] += 1
+                        timeline[bucket]["duration_ns"] += duration
+                    if event.get("operation") not in {"MPI_Send", "MPI_Isend"}:
+                        continue
+                    source = event.get("rank")
+                    destination = event.get("peer")
+                    payload_bytes = event.get("payload_bytes")
+                    if not all(
+                        isinstance(value, int) and not isinstance(value, bool)
+                        for value in (source, destination, payload_bytes)
+                    ) or not (0 <= source < world_size and 0 <= destination < world_size and payload_bytes >= 0):
+                        reject(f"ignored invalid send event in {path.name}:{line_number}")
+                        continue
+                    edge = edges[(source, destination)]
+                    edge[0] += payload_bytes
+                    edge[1] += 1
+        except OSError as exc:
+            reject(f"could not finish reading {path.name}: {exc}")
 
     denominator = total_bytes_sent or 1
-    return sorted(
+    communication_edges = sorted(
         (
             CommunicationEdge(
                 source=source,
@@ -229,6 +235,7 @@ def _load_communication_edges(
         key=lambda edge: edge.bytes,
         reverse=True,
     )
+    return communication_edges, records_by_rank, rejected
 
 
 def _aggregate_operations(summaries: Iterable[RankSummary]) -> Dict[str, OperationStats]:
@@ -384,7 +391,6 @@ def analyze(directory: Path, straggler_threshold: float = 1.20) -> AnalysisResul
     complete = len(summaries) == world_size and all(s.complete for s in summaries)
     if not complete:
         warnings.append("capture is incomplete; runtimes and findings describe partial evidence")
-    event_paths = list(directory.glob("rank-*-events.jsonl"))
     events_dropped = any(s.context.get("events_dropped", "0") != "0" for s in summaries)
     request_overflow_known = all(
         "request_tracking_overflows" in summary.context for summary in summaries
@@ -407,8 +413,6 @@ def analyze(directory: Path, straggler_threshold: float = 1.20) -> AnalysisResul
         )
     if writer_failed:
         warnings.append("background event writer failed; event detail may be incomplete")
-    if not event_paths:
-        warnings.append("no event streams; communication and timeline coverage unavailable")
     if metadata.get("return_code", 0) != 0:
         warnings.append("launcher did not complete successfully; review run metadata")
         complete = False
@@ -420,11 +424,27 @@ def analyze(directory: Path, straggler_threshold: float = 1.20) -> AnalysisResul
     if mpi_time > aggregate_runtime:
         warnings.append("summed MPI call time exceeds wall time; concurrent threads may overlap")
 
-    event_warning_count = len(warnings)
-    communication_edges = _load_communication_edges(
+    communication_edges, records_by_rank, event_records_rejected = _load_communication_edges(
         directory, total_bytes_sent, warnings, world_size, timeline, maximum_runtime
     )
-    event_records_rejected = len(warnings) > event_warning_count
+    if not records_by_rank:
+        warnings.append("no readable event streams; communication and timeline coverage unavailable")
+    missing_streams = mismatched_counts = 0
+    for summary in summaries:
+        if summary.context.get("tracing_enabled") != "true":
+            continue
+        if summary.rank not in records_by_rank:
+            missing_streams += 1
+            continue
+        written = summary.context.get("events_written", "")
+        if (summary.complete and summary.context.get("writer_failed") == "false"
+                and written.isascii() and written.isdecimal()
+                and (written.lstrip("0") or "0") != str(records_by_rank[summary.rank])):
+            mismatched_counts += 1
+    if missing_streams:
+        warnings.append(f"event streams are missing or unreadable for {missing_streams} traced ranks")
+    if mismatched_counts:
+        warnings.append(f"event record counts differ from finalized summaries for {mismatched_counts} ranks")
 
     partitioned_capabilities = {
         summary.context.get("partitioned_requests", "unknown") for summary in summaries
@@ -432,8 +452,12 @@ def analyze(directory: Path, straggler_threshold: float = 1.20) -> AnalysisResul
     coverage_reasons = []
     if not complete:
         coverage_reasons.append("capture_incomplete")
-    if not event_paths:
+    if not records_by_rank:
         coverage_reasons.append("event_stream_unavailable")
+    if missing_streams:
+        coverage_reasons.append("rank_event_stream_missing")
+    if mismatched_counts:
+        coverage_reasons.append("event_record_count_mismatch")
     if event_limit_reached:
         coverage_reasons.append("event_limit_reached")
     if writer_failed:
@@ -446,9 +470,9 @@ def analyze(directory: Path, straggler_threshold: float = 1.20) -> AnalysisResul
         "summary": "complete" if complete else "partial",
         "event_detail": (
             "unavailable"
-            if not event_paths
+            if not records_by_rank
             else "partial"
-            if events_dropped or writer_failed or event_records_rejected
+            if events_dropped or writer_failed or event_records_rejected or missing_streams or mismatched_counts
             else "observed"
         ),
         "request_lifecycle": (
